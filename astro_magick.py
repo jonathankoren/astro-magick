@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 
 try:
     from skyfield import almanac
-    from skyfield.api import load, wgs84, N, E, Star
+    from skyfield.api import load, wgs84, N, E, Star, load_constellation_map, position_of_radec
     from skyfield.framelib import ecliptic_frame
     from skyfield.eclipselib import lunar_eclipses
     from skyfield.data import hipparcos
@@ -147,6 +147,60 @@ def ecl_separation(lon_a, lon_b):
     """Shortest angular distance between two ecliptic longitudes (0–180°)."""
     diff = abs(lon_a - lon_b) % 360.0
     return diff if diff <= 180.0 else 360.0 - diff
+
+
+# Module-level cache for the IAU constellation lookup function
+_CONSTELLATION_AT = None
+
+# Full IAU constellation abbreviation → proper name
+IAU_CONST_NAMES = {
+    "And": "Andromeda",    "Ant": "Antlia",       "Aps": "Apus",
+    "Aqr": "Aquarius",     "Aql": "Aquila",        "Ara": "Ara",
+    "Ari": "Aries",        "Aur": "Auriga",        "Boo": "Boötes",
+    "Cae": "Caelum",       "Cam": "Camelopardalis","Cnc": "Cancer",
+    "CVn": "Canes Venatici","CMa": "Canis Major",  "CMi": "Canis Minor",
+    "Cap": "Capricornus",  "Car": "Carina",        "Cas": "Cassiopeia",
+    "Cen": "Centaurus",    "Cep": "Cepheus",       "Cet": "Cetus",
+    "Cha": "Chamaeleon",   "Cir": "Circinus",      "Col": "Columba",
+    "Com": "Coma Berenices","CrA": "Corona Australis","CrB": "Corona Borealis",
+    "Crv": "Corvus",       "Crt": "Crater",        "Cru": "Crux",
+    "Cyg": "Cygnus",       "Del": "Delphinus",     "Dor": "Dorado",
+    "Dra": "Draco",        "Equ": "Equuleus",      "Eri": "Eridanus",
+    "For": "Fornax",       "Gem": "Gemini",        "Gru": "Grus",
+    "Her": "Hercules",     "Hor": "Horologium",    "Hya": "Hydra",
+    "Hyi": "Hydrus",       "Ind": "Indus",         "Lac": "Lacerta",
+    "Leo": "Leo",          "LMi": "Leo Minor",     "Lep": "Lepus",
+    "Lib": "Libra",        "Lup": "Lupus",         "Lyn": "Lynx",
+    "Lyr": "Lyra",         "Men": "Mensa",         "Mic": "Microscopium",
+    "Mon": "Monoceros",    "Mus": "Musca",         "Nor": "Norma",
+    "Oct": "Octans",       "Oph": "Ophiuchus",     "Ori": "Orion",
+    "Pav": "Pavo",         "Peg": "Pegasus",       "Per": "Perseus",
+    "Phe": "Phoenix",      "Pic": "Pictor",        "Psc": "Pisces",
+    "PsA": "Piscis Austrinus","Pup": "Puppis",     "Pyx": "Pyxis",
+    "Ret": "Reticulum",    "Sge": "Sagitta",       "Sgr": "Sagittarius",
+    "Sco": "Scorpius",     "Scl": "Sculptor",      "Sct": "Scutum",
+    "Ser": "Serpens",      "Sex": "Sextans",       "Tau": "Taurus",
+    "Tel": "Telescopium",  "Tri": "Triangulum",    "TrA": "Triangulum Australe",
+    "Tuc": "Tucana",       "UMa": "Ursa Major",    "UMi": "Ursa Minor",
+    "Vel": "Vela",         "Vir": "Virgo",         "Vol": "Volans",
+    "Vul": "Vulpecula",
+}
+
+
+def star_true_constellation(star_obj, earth, ts, t):
+    """
+    Return the true IAU constellation name for a star using Skyfield's
+    load_constellation_map(), which uses the official 2D boundary data
+    (RA + Dec, not just ecliptic longitude).  Returns full name e.g. 'Canis Major'.
+    """
+    global _CONSTELLATION_AT
+    if _CONSTELLATION_AT is None:
+        _CONSTELLATION_AT = load_constellation_map()
+    astr = earth.at(t).observe(star_obj).apparent()
+    ra, dec, _ = astr.radec()
+    pos  = position_of_radec(ra.hours, dec.degrees)
+    abbr = _CONSTELLATION_AT(pos)
+    return IAU_CONST_NAMES.get(abbr, abbr)
 
 
 def find_conjunction_time(planet_name, star_name, start_date, eph, ts, observer,
@@ -584,16 +638,24 @@ def check_eclipses(eph, ts, date):
 # ─────────────────────────────────────────────
 
 def check_conjunctions(positions, threshold=8.0):
+    """
+    Return list of (a, b, separation_deg, aspect) for each planet pair.
+    aspect is "conj" (within threshold of 0°) or "opp" (within threshold of 180°).
+    """
     names = list(positions.keys())
     results = []
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
             a, b = names[i], names[j]
-            diff = abs(positions[a] - positions[b])
+            diff = abs(positions[a] - positions[b]) % 360
             if diff > 180:
                 diff = 360 - diff
+            # diff is now the shortest arc (0–180°)
             if diff <= threshold:
-                results.append((a, b, round(diff, 2)))
+                results.append((a, b, round(diff, 2), "conj"))
+            elif diff >= 180 - threshold:
+                opp_diff = round(180 - diff, 2)
+                results.append((a, b, opp_diff, "opp"))
     return results
 
 # ─────────────────────────────────────────────
@@ -1162,12 +1224,13 @@ def print_report(eph, ts, date, lat, lon, tz):
 
     print(bar)
 
-    conj = check_conjunctions(bodies_lon)
-    if conj:
+    aspects = check_conjunctions(bodies_lon)
+    if aspects:
         print()
-        print("  CONJUNCTIONS & CLOSE ASPECTS (within 8 deg):")
-        for a, b, diff in conj:
-            line = f"    {PLANET_SYMBOLS[a]} {a}  conj  {PLANET_SYMBOLS[b]} {b}  -- {diff} deg apart"
+        print("  CONJUNCTIONS & OPPOSITIONS (within 8 deg of exact):")
+        for a, b, diff, aspect in aspects:
+            label = "conj" if aspect == "conj" else "opp "
+            line = f"    {PLANET_SYMBOLS[a]} {a}  {label}  {PLANET_SYMBOLS[b]} {b}  -- {diff} deg from exact"
             if diff <= 3.0:
                 line += "  [very tight]"
             print(line)
@@ -1675,6 +1738,334 @@ def find_eclipses(eph, ts, start_date, observer, tz):
 
 
 # ─────────────────────────────────────────────
+#  BRIGHTEST STARS TABLE  (--brightest)
+# ─────────────────────────────────────────────
+#
+# 100 brightest stars visible from the northern hemisphere with IAU proper names,
+# identified by Hipparcos catalog number.  Stars with ecliptic latitude |β| > 10°
+# will never have a close planetary conjunction (planets stay within ~7–8° of the
+# ecliptic) and are included in the table but show "--------" in aspect columns.
+#
+# Ecliptic latitudes are approximate J2000 values used only for the |β| > 10° test.
+# All position computations use Skyfield at runtime.
+
+BRIGHTEST_STARS = [
+    # (name,            HIP,    ecl_lat_deg)   # Bayer / constellation
+    ("Sirius",        32349,    -39.6),   # Alpha CMa
+    ("Arcturus",      69673,    +30.7),   # Alpha Boo
+    ("Vega",          91262,    +61.5),   # Alpha Lyr
+    ("Capella",       24608,    +22.9),   # Alpha Aur
+    ("Rigel",         24436,    -31.1),   # Beta Ori
+    ("Procyon",       37279,    -16.0),   # Alpha CMi
+    ("Betelgeuse",    27989,    -16.0),   # Alpha Ori
+    ("Altair",        97649,    -29.3),   # Alpha Aql
+    ("Aldebaran",     21421,     -5.5),   # Alpha Tau  ← ecliptic
+    ("Antares",       80763,     -4.6),   # Alpha Sco  ← ecliptic
+    ("Spica",         65474,     -2.1),   # Alpha Vir  ← ecliptic
+    ("Pollux",        37826,     +6.7),   # Beta Gem   ← near ecliptic
+    ("Fomalhaut",    113368,    -21.1),   # Alpha PsA
+    ("Deneb",        102098,    +60.0),   # Alpha Cyg
+    ("Regulus",       49669,     +0.5),   # Alpha Leo  ← ecliptic
+    ("Castor",        36850,    +10.1),   # Alpha Gem
+    ("Bellatrix",     25336,    -24.8),   # Gamma Ori
+    ("Elnath",        25428,     -5.4),   # Beta Tau   ← near ecliptic
+    ("Alnilam",       26311,    -23.9),   # Epsilon Ori
+    ("Alnitak",       26727,    -24.6),   # Zeta Ori
+    ("Alioth",        62956,    +56.6),   # Epsilon UMa
+    ("Dubhe",         54061,    +51.9),   # Alpha UMa
+    ("Mirfak",        15863,    +33.4),   # Alpha Per
+    ("Kaus Australis",90185,    -21.0),   # Epsilon Sgr
+    ("Alkaid",        67301,    +54.3),   # Eta UMa
+    ("Menkalinan",    28360,    +16.8),   # Beta Aur
+    ("Alhena",        32246,     -7.2),   # Gamma Gem  ← near ecliptic
+    ("Alphard",       46390,    -22.0),   # Alpha Hya
+    ("Polaris",       11767,    +66.1),   # Alpha UMi
+    ("Hamal",          9884,     +9.6),   # Alpha Ari  ← near ecliptic
+    ("Algieba",       50583,    +13.3),   # Gamma Leo
+    ("Diphda",         3419,    -20.9),   # Beta Cet
+    ("Nunki",         92855,    -26.3),   # Sigma Sgr
+    ("Mintaka",       26207,    -23.2),   # Delta Ori
+    ("Saiph",         27366,    -24.7),   # Kappa Ori
+    ("Alpheratz",       677,    +25.6),   # Alpha And
+    ("Kochab",        72607,    +71.9),   # Beta UMi
+    ("Rasalhague",    86032,    +36.0),   # Alpha Oph
+    ("Algol",         14576,    +22.5),   # Beta Per
+    ("Almach",         9640,    +31.0),   # Gamma And
+    ("Denebola",      57632,    +12.3),   # Beta Leo
+    ("Schedar",        3179,    +46.9),   # Alpha Cas
+    ("Izar",          72105,    +44.1),   # Epsilon Boo
+    ("Zubenelgenubi", 72622,     +0.7),   # Alpha Lib  ← ecliptic
+    ("Aludra",        35904,    -26.0),   # Eta CMa
+    ("Enif",         107315,    +30.1),   # Epsilon Peg
+    ("Nashira",      107556,     -2.5),   # Gamma Cap  ← ecliptic
+    ("Sadalmelik",   109074,    -11.0),   # Alpha Aqr
+    ("Markab",       113963,    +14.5),   # Alpha Peg
+    ("Sabik",         84012,     -1.5),   # Eta Oph    ← ecliptic
+    ("Graffias",      78820,     -1.0),   # Beta Sco   ← ecliptic
+    ("Dschubba",      78401,     -1.3),   # Delta Sco  ← ecliptic
+    ("Girtab",        87261,    -14.0),   # Kappa Sco
+    ("Kaus Media",    89931,    -22.0),   # Delta Sgr
+    ("Ascella",       93506,    -25.0),   # Zeta Sgr
+    ("Porrima",       61941,     -1.7),   # Gamma Vir  ← ecliptic
+    ("Alcyone",       17702,     +4.0),   # Eta Tau (Pleiades) ← near ecliptic
+    ("Algorab",       59803,    -12.3),   # Delta Crv
+    ("Unukalhai",     80179,    +25.6),   # Alpha Ser
+    ("Zubeneschamali",74785,     +8.9),   # Beta Lib   ← near ecliptic
+    ("Ain",           20889,     -5.1),   # Epsilon Tau ← near ecliptic
+    ("Sadalsuud",    106278,     -9.0),   # Beta Aqr   ← near ecliptic
+    ("Gienah",       102488,    +31.0),   # Epsilon Cyg
+    ("Matar",        109427,    +20.8),   # Eta Peg
+    ("Alphecca",      76267,    +44.7),   # Alpha CrB
+    ("Wezen",         34444,    -27.0),   # Delta CMa
+    ("Mirzam",        30324,    -27.0),   # Beta CMa
+    ("Eltanin",       87833,    +75.0),   # Gamma Dra
+    ("Alderamin",    105199,    +77.5),   # Alpha Cep
+    ("Sargas",        86228,    -15.5),   # Theta Sco
+    ("Mira",          10826,    -14.7),   # Omicron Cet (variable)
+    ("Alrakis",       82545,    +55.0),   # Mu Dra
+    ("Alphecka",      76267,    +44.7),   # dup Alphecca — skip below
+    ("Prima Hyadum",  20205,     -5.0),   # Gamma Tau  ← near ecliptic
+    ("Taygeta",       17573,     +4.0),   # 19 Tau (Pleiades)
+]
+
+# Deduplicate by HIP number
+_seen_hip = set()
+_deduped  = []
+for _entry in BRIGHTEST_STARS:
+    if _entry[1] not in _seen_hip:
+        _seen_hip.add(_entry[1])
+        _deduped.append(_entry)
+BRIGHTEST_STARS = _deduped
+
+# Stars with |ecliptic lat| > this threshold never have planetary conjunctions
+BRIGHTEST_ECL_LIMIT = 10.0   # degrees
+BRIGHTEST_WARN      = 20.0   # show approaching within this many degrees
+BRIGHTEST_ORB       =  6.0   # "in orb" threshold
+
+# Module-level cache: (name → Star object) populated on first call
+_BRIGHTEST_STAR_CACHE = None
+
+def get_brightest_stars():
+    """
+    Load Hipparcos Star objects for all entries in BRIGHTEST_STARS.
+    Returns list of (name, ecl_lat, star_obj_or_None).
+    star_obj is None if the HIP number is not in the catalog.
+    Cached after first call.
+    """
+    global _BRIGHTEST_STAR_CACHE, _HIP_DF_CACHE
+    if _BRIGHTEST_STAR_CACHE is not None:
+        return _BRIGHTEST_STAR_CACHE
+
+    # Reuse the Hipparcos dataframe loaded by get_behenian_stars if available
+    if _HIP_DF_CACHE is None:
+        # Reuse the same loader pattern as get_behenian_stars()
+        from skyfield.data import hipparcos
+        print("Loading Hipparcos catalog (downloads hip_main.dat on first run, ~37MB)...",
+              file=__import__('sys').stderr)
+        with load.open(hipparcos.URL) as f:
+            _HIP_DF_CACHE = hipparcos.load_dataframe(f)
+
+    result = []
+    for name, hip, ecl_lat in BRIGHTEST_STARS:
+        try:
+            row = _HIP_DF_CACHE.loc[hip]
+            star_obj = Star.from_dataframe(row)
+        except Exception:
+            star_obj = None
+        result.append((name, ecl_lat, star_obj))
+
+    _BRIGHTEST_STAR_CACHE = result
+    return result
+
+
+def brightest_aspects(planet_name, ecl_lon, date, tz, eph, ts, observer, topos):
+    """
+    For each bright star that is near the ecliptic (|β| <= BRIGHTEST_ECL_LIMIT)
+    and within BRIGHTEST_WARN degrees of planet_name, return an aspect dict.
+    Stars too far from the ecliptic return a stub with can_conjunct=False.
+    Only stars the planet is actually approaching are included (moving-away dropped).
+    """
+    earth   = eph["earth"]
+    t_noon  = ts.from_datetime(
+        datetime.datetime(date.year, date.month, date.day, 12, 0, 0,
+                          tzinfo=datetime.timezone.utc))
+
+    stars   = get_brightest_stars()
+    rows    = []
+    for star_name, ecl_lat, star_obj in stars:
+        can_conjunct = abs(ecl_lat) <= BRIGHTEST_ECL_LIMIT
+
+        if not can_conjunct or star_obj is None:
+            # Include as a display stub only — no computation
+            rows.append({
+                "star":         star_name,
+                "can_conjunct": False,
+                "separation":   None,
+                "within_orb":   False,
+                "approach_dt":  None,
+            })
+            continue
+
+        p_obj    = eph[SKYFIELD_NAMES[planet_name]]
+        p_astr   = earth.at(t_noon).observe(p_obj).apparent()
+        s_astr   = earth.at(t_noon).observe(star_obj).apparent()
+        sep      = p_astr.separation_from(s_astr).degrees
+
+        if sep > BRIGHTEST_WARN:
+            continue   # too far away right now — omit entirely
+
+        within_orb  = sep <= BRIGHTEST_ORB
+        approach_dt = None
+        if not within_orb:
+            approach_dt = find_conjunction_time(
+                planet_name, star_name, date, eph, ts, observer, topos, tz)
+            if approach_dt is None:
+                continue   # moving away — drop row
+
+        rows.append({
+            "star":         star_name,
+            "can_conjunct": True,
+            "separation":   round(sep, 2),
+            "within_orb":   within_orb,
+            "approach_dt":  approach_dt,
+        })
+
+    return rows
+
+
+def _bright_star_sun_sep(star_obj, earth, ts, t_noon, sun_lon):
+    """Return ecliptic separation between star and Sun."""
+    if star_obj is None:
+        return 0.0
+    s_lon = behenian_ecl_lon(star_obj, earth, ts, t_noon)
+    return ecl_separation(s_lon, sun_lon)
+
+
+def print_brightest_report(eph, ts, date, lat, lon, tz):
+    """
+    Print the brightest-stars aspects table.  One row per planet×star pair.
+    Stars too far from the ecliptic show '--------' in aspect columns.
+    """
+    lon_sign = E if lon >= 0 else -E
+    topos    = wgs84.latlon(lat * N, abs(lon) * lon_sign)
+    observer = eph["earth"] + topos
+    earth    = eph["earth"]
+
+    local_noon = datetime.datetime(date.year, date.month, date.day, 12, 0, 0, tzinfo=tz)
+    t_noon     = ts.from_datetime(local_noon.astimezone(datetime.timezone.utc))
+
+    sun_lon, _, _ = get_body_position(eph, ts, "Sun", t_noon, observer)
+    stars         = get_brightest_stars()
+
+    print()
+    print()
+    print("=" * 78)
+    print(f"  BRIGHTEST STARS  --  {date.strftime('%A, %B %d, %Y')}")
+    print("=" * 78)
+
+    # Columns: SIGN = tropical zodiac; CONSTELLATION = true IAU (RA/Dec);
+    # CONST SIGN = zodiac sign from ecliptic longitude of constellation
+    RW = dict(star=15, sign=12, const=20, constsign=12, planet=8,
+              ang=8, lon=8, status=14, approach=16, vis=11)
+
+    def fmt_rrow(star, sign, const, constsign, planet, ang, lon, status, approach, vis):
+        return (f"  {star:<{RW['star']}} {sign:<{RW['sign']}} {const:<{RW['const']}}"
+                f" {constsign:<{RW['constsign']}}  {planet:<{RW['planet']}}"
+                f" {ang:>{RW['ang']}} {lon:>{RW['lon']}}  {status:<{RW['status']}}"
+                f" {approach:<{RW['approach']}}  {vis:<{RW['vis']}}")
+
+    rhdr = fmt_rrow('STAR', 'SIGN', 'CONSTELLATION', 'CONST SIGN',
+                    'PLANET', 'ANG SEP', 'LON SEP', 'STATUS', 'APPROACH', 'VISIBLE')
+    bar  = "-" * len(rhdr)
+    print(bar)
+    print(rhdr)
+    print(bar)
+
+    planets_list = ["Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn"]
+
+    for star_name, ecl_lat, star_obj in stars:
+        can_conjunct = abs(ecl_lat) <= BRIGHTEST_ECL_LIMIT
+
+        # Night visibility: star > 15° from Sun (longitude-based heliacal rule)
+        if star_obj is not None:
+            star_sun_sep = _bright_star_sun_sep(star_obj, earth, ts, t_noon, sun_lon)
+            vis_str = "night" if star_sun_sep > 15.0 else "solar glare"
+        else:
+            vis_str = "unknown"
+
+        if star_obj is None:
+            print(fmt_rrow(star_name, "---", "---", "---", "---", "---", vis_str))
+            continue
+
+        # Compute star ecliptic longitude once for this epoch
+        star_lon = behenian_ecl_lon(star_obj, earth, ts, t_noon)
+        s_astr   = earth.at(t_noon).observe(star_obj).apparent()
+
+        found_any_planet = False
+        for planet_name in planets_list:
+            ecl_lon, _, _ = get_body_position(eph, ts, planet_name, t_noon, observer)
+            p_astr        = earth.at(t_noon).observe(eph[SKYFIELD_NAMES[planet_name]]).apparent()
+
+            ang_sep = p_astr.separation_from(s_astr).degrees          # true on-sky
+            lon_sep = ecl_separation(ecl_lon, star_lon)                # longitude only
+
+            # For high-latitude stars (can_conjunct=False), only lon_sep is meaningful.
+            # For near-ecliptic stars, use the smaller of the two.
+            # Either way, filter on lon_sep — it always reflects longitude alignment.
+            if lon_sep > BRIGHTEST_WARN:
+                continue
+
+            # within_orb: true conjunction only possible for near-ecliptic stars,
+            # but longitude in-orb is shown for all stars.
+            if can_conjunct:
+                within_orb = min(ang_sep, lon_sep) <= BRIGHTEST_ORB
+            else:
+                within_orb = lon_sep <= BRIGHTEST_ORB
+
+            approach_dt = None
+            if not within_orb:
+                approach_dt = find_conjunction_time(
+                    planet_name, star_name, date, eph, ts, observer, topos, tz)
+                if approach_dt is None:
+                    continue   # moving away
+
+            if within_orb:
+                status_str   = "IN ORB  <6 deg"
+                approach_str = "---"
+            else:
+                status_str   = "approaching"
+                approach_str = approach_dt.strftime("%a %b %d %H:%M")
+
+            # ANG SEP shows "--------" for stars too far from ecliptic for true conjunction
+            ang_str = "--------" if not can_conjunct else f"{ang_sep:.1f} deg"
+            lon_str = f"{lon_sep:.1f} deg"
+            b_sign    = zodiac_sign(star_lon)
+            b_const   = star_true_constellation(star_obj, earth, ts, t_noon)
+            b_consign, _ = astronomical_constellation(star_lon)
+            print(fmt_rrow(star_name, b_sign, b_const, b_consign, planet_name,
+                           ang_str, lon_str, status_str, approach_str, vis_str))
+            found_any_planet = True
+
+        # If no planet is within BRIGHTEST_WARN longitude of this star, omit the row.
+        # A blank "---" row adds no information.
+
+    print(bar)
+    print(f"  SIGN       = tropical zodiac sign of star's ecliptic longitude")
+    print(f"  CONSTELL.  = true IAU constellation (2D sky boundary, RA/Dec)")
+    print(f"  CONST SIGN = zodiac-style sign from ecliptic longitude of constellation")
+    print(f"  ANG SEP    = true on-sky angular separation")
+    print(f"  LON SEP  = ecliptic longitude separation only (ignores latitude)")
+    print(f"  ORB      = within {BRIGHTEST_ORB:.0f} deg by true angular separation (real conjunction)")
+    print(f"  LONG ORB = within {BRIGHTEST_ORB:.0f} deg by longitude only (planet on same degree, not physically close)")
+    print(f"  VISIBLE  = star > 15 deg from Sun (heliacal rule)")
+    print()
+    print()
+    print("=" * 78)
+    print()
+    print()
+
+
+# ─────────────────────────────────────────────
 #  BEHENIAN REPORT
 # ─────────────────────────────────────────────
 
@@ -1766,21 +2157,48 @@ def print_behenian_report(eph, ts, date, lat, lon, tz):
         print()
         return
 
-    # Column widths
-    BW = dict(planet=7, star=12, sep=8, status=14, approach=16, vis=11)
+    # Pre-compute star sign + constellation from ecliptic longitude
+    earth_b  = eph["earth"]
+    t_noon_b = ts.from_datetime(
+        datetime.datetime(date.year, date.month, date.day, 12, 0, 0,
+                          tzinfo=datetime.timezone.utc))
+    beh_stars_cache = {n: s for n, s in get_behenian_stars()}
 
-    def fmt_brow(planet, star, sep, status, approach, vis):
-        return (f"  {planet:<{BW['planet']}} {star:<{BW['star']}} {sep:>{BW['sep']}}"
+    def star_cols(star_name):
+        """Return (sign, constellation, constsign) for a star.
+        sign        = tropical zodiac sign from ecliptic longitude
+        constellation = true IAU constellation (2D RA/Dec boundary)
+        constsign   = zodiac sign from ecliptic longitude (same as sign —
+                      the ecliptic-longitude-based 'constellation sign')
+        """
+        star_obj = beh_stars_cache.get(star_name)
+        if star_obj is None:
+            return "?", "?", "?"
+        s_lon   = behenian_ecl_lon(star_obj, earth_b, ts, t_noon_b)
+        sign    = zodiac_sign(s_lon)
+        const   = star_true_constellation(star_obj, earth_b, ts, t_noon_b)
+        consign, _ = astronomical_constellation(s_lon)
+        return sign, const, consign
+
+    # Column widths
+    # sign=12 fits "Sagittarius"; const=20 fits "Triangulum Australe"; constsign=12
+    BW = dict(planet=8, star=13, sign=12, const=20, constsign=12, sep=8,
+              status=14, approach=16, vis=11)
+
+    def fmt_brow(planet, star, sign, const, constsign, sep, status, approach, vis):
+        return (f"  {planet:<{BW['planet']}} {star:<{BW['star']}} {sign:<{BW['sign']}}"
+                f" {const:<{BW['const']}} {constsign:<{BW['constsign']}} {sep:>{BW['sep']}}"
                 f"  {status:<{BW['status']}} {approach:<{BW['approach']}}  {vis:<{BW['vis']}}")
 
-    bhdr = fmt_brow('PLANET', 'STAR', 'SEP', 'STATUS', 'APPROACH', 'VISIBLE')
+    bhdr = fmt_brow('PLANET', 'STAR', 'SIGN', 'CONSTELLATION', 'CONST SIGN',
+                    'SEP', 'STATUS', 'APPROACH', 'VISIBLE')
     bar  = "-" * len(bhdr)
     print(bar)
     print(bhdr)
     print(bar)
 
     for r in rows:
-        sep_str    = f"{r['sep']:.1f} deg"
+        sep_str  = f"{r['sep']:.1f} deg"
         if r["within_orb"]:
             status = "IN ORB  <6 deg"
             approach_str = "---"
@@ -1790,10 +2208,15 @@ def print_behenian_report(eph, ts, date, lat, lon, tz):
                 approach_str = r["approach_dt"].strftime("%a %b %d %H:%M")
             else:
                 approach_str = "none in 1 yr"
-        vis_str = "night" if r["night_vis"] else "solar glare"
-        print(fmt_brow(r["planet"], r["star"], sep_str, status, approach_str, vis_str))
+        vis_str              = "night" if r["night_vis"] else "solar glare"
+        sign, const, consign = star_cols(r["star"])
+        print(fmt_brow(r["planet"], r["star"], sign, const, consign,
+                       sep_str, status, approach_str, vis_str))
 
     print(bar)
+    print(f"  SIGN       = tropical zodiac sign of star's ecliptic longitude")
+    print(f"  CONSTELL.  = true IAU constellation (2D sky boundary, RA/Dec)")
+    print(f"  CONST SIGN = zodiac-style sign from ecliptic longitude of constellation")
     print(f"  Orb: within {BEHENIAN_ORB:.0f} deg = active influence  |  Shown: within {BEHENIAN_WARN:.0f} deg")
     print(f"  Approach = Skyfield-computed actual conjunction time (within 366 days)")
     print(f"  Night visible = star >15 deg from Sun (heliacal rule)")
@@ -2759,6 +3182,8 @@ Ephemeris:   de421.bsp (~17MB, downloaded automatically on first run)
                         help="Show next partial and total lunar/solar eclipses")
     parser.add_argument("--behenian",      action="store_true", default=False,
                         help="Show Behenian fixed star aspects (planets within 20 deg)")
+    parser.add_argument("--brightest",     action="store_true", default=False,
+                        help="Show brightest named stars and planetary conjunctions")
     parser.add_argument("--equinoxes",      action="store_true", default=False,
                         help="Show next equinoxes and solstices with solar noon and moon phase")
     parser.add_argument("--json",          action="store_true", default=False,
@@ -2797,6 +3222,8 @@ Ephemeris:   de421.bsp (~17MB, downloaded automatically on first run)
         print_report(eph, ts, d, lat, lon, tz)
         if args.behenian:
             print_behenian_report(eph, ts, d, lat, lon, tz)
+        if args.brightest:
+            print_brightest_report(eph, ts, d, lat, lon, tz)
         if args.nighttransit:
             print_night_transit_report(eph, ts, d, lat, lon, tz)
             if args.behenian:
