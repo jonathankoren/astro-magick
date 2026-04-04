@@ -2180,18 +2180,19 @@ def print_behenian_report(eph, ts, date, lat, lon, tz):
         consign, _ = astronomical_constellation(s_lon)
         return sign, const, consign
 
-    # Column widths
+    # Column order matches Brightest table: STAR | SIGN | CONSTELLATION | CONST SIGN | PLANET | SEP | ...
     # sign=12 fits "Sagittarius"; const=20 fits "Triangulum Australe"; constsign=12
-    BW = dict(planet=8, star=13, sign=12, const=20, constsign=12, sep=8,
+    BW = dict(star=13, sign=12, const=20, constsign=12, planet=8, sep=8,
               status=14, approach=16, vis=11)
 
-    def fmt_brow(planet, star, sign, const, constsign, sep, status, approach, vis):
-        return (f"  {planet:<{BW['planet']}} {star:<{BW['star']}} {sign:<{BW['sign']}}"
-                f" {const:<{BW['const']}} {constsign:<{BW['constsign']}} {sep:>{BW['sep']}}"
+    def fmt_brow(star, sign, const, constsign, planet, sep, status, approach, vis):
+        return (f"  {star:<{BW['star']}} {sign:<{BW['sign']}}"
+                f" {const:<{BW['const']}} {constsign:<{BW['constsign']}}"
+                f" {planet:<{BW['planet']}} {sep:>{BW['sep']}}"
                 f"  {status:<{BW['status']}} {approach:<{BW['approach']}}  {vis:<{BW['vis']}}")
 
-    bhdr = fmt_brow('PLANET', 'STAR', 'SIGN', 'CONSTELLATION', 'CONST SIGN',
-                    'SEP', 'STATUS', 'APPROACH', 'VISIBLE')
+    bhdr = fmt_brow('STAR', 'SIGN', 'CONSTELLATION', 'CONST SIGN',
+                    'PLANET', 'SEP', 'STATUS', 'APPROACH', 'VISIBLE')
     bar  = "-" * len(bhdr)
     print(bar)
     print(bhdr)
@@ -2210,7 +2211,7 @@ def print_behenian_report(eph, ts, date, lat, lon, tz):
                 approach_str = "none in 1 yr"
         vis_str              = "night" if r["night_vis"] else "solar glare"
         sign, const, consign = star_cols(r["star"])
-        print(fmt_brow(r["planet"], r["star"], sign, const, consign,
+        print(fmt_brow(r["star"], sign, const, consign, r["planet"],
                        sep_str, status, approach_str, vis_str))
 
     print(bar)
@@ -2787,6 +2788,492 @@ def build_equinox_json(eph, ts, start_date, lat, lon, tz):
     return rows
 
 
+# ─────────────────────────────────────────────
+#  RISINGS TABLE  (--risings)
+# ─────────────────────────────────────────────
+
+def _star_rise_transit_set(star_obj, star_name, observer, earth, ts, tz, date):
+    """
+    Compute rise, upper transit, antitransit (lower transit), and set for a
+    fixed star on `date`.  Returns dict with keys:
+      rise, transit, antitransit, set_, status, alt
+    All datetimes are UTC; status: 'normal', 'circumpolar', or 'never'.
+
+    Transit search uses a 36h window (midnight → next-day noon).
+    Rise/set search uses a 48h window (prev-day noon → next-day noon) to
+    capture rises that occurred before local midnight (e.g. a star rising at
+    22:00 yesterday that transits at 02:00 today).
+    Arc-pairing selects the last rise before the transit and first set after.
+    """
+    horizon_deg = -0.5667   # standard for point sources
+
+    # Transit search: today midnight → next-day noon (36h forward)
+    # Rise/set search: previous-day noon → next-day noon (48h total)
+    # The wider rise/set window ensures we catch rises that happened before
+    # midnight (e.g. a star that rose at 22:00 yesterday and transits at 02:00
+    # today — the rise would be missed by a midnight-start window).
+    local_start     = datetime.datetime(date.year, date.month, date.day,  0, 0, 0, tzinfo=tz)
+    local_start_ext = local_start - datetime.timedelta(hours=12)   # prev-day noon
+    local_end36     = datetime.datetime(date.year, date.month, date.day, 12, 0, 0, tzinfo=tz)                       + datetime.timedelta(days=1)
+    t0      = ts.from_datetime(local_start.astimezone(datetime.timezone.utc))
+    t0_ext  = ts.from_datetime(local_start_ext.astimezone(datetime.timezone.utc))
+    t1_36   = ts.from_datetime(local_end36.astimezone(datetime.timezone.utc))
+
+    # Upper transit via find_transits (Skyfield's recommended approach for stars)
+    transit_utc     = None
+    antitransit_utc = None
+    # Primary: find_transits gives upper culmination directly
+    try:
+        trans_times = almanac.find_transits(observer, star_obj, t0, t1_36)
+        if len(trans_times) > 0:
+            t_up = trans_times[0]
+            alt_up, _, _ = observer.at(t_up).observe(star_obj).apparent().altaz()
+            if alt_up.degrees > -90:
+                transit_utc = t_up.utc_datetime()
+    except Exception:
+        pass
+
+    if transit_utc is None:
+        # Fallback: sample every 30 min
+        t1_24 = ts.from_datetime(
+            datetime.datetime(date.year, date.month, date.day, 23, 59, 59, tzinfo=tz)
+            .astimezone(datetime.timezone.utc))
+        transit_tt, _ = find_star_transit(star_obj, observer, ts, t0, t1_24)
+        transit_utc = ts.tt_jd(transit_tt).utc_datetime() if transit_tt else None
+
+    # Antitransit: lower culmination ≈ upper transit + half sidereal day (11h58m02s)
+    # Find it by scanning ±2h around that estimate using find_transits on a shifted window
+    if transit_utc is not None:
+        HALF_SIDEREAL = datetime.timedelta(hours=11, minutes=58, seconds=2)
+        anti_estimate = transit_utc + HALF_SIDEREAL
+        anti_t0 = ts.from_datetime(
+            (anti_estimate - datetime.timedelta(hours=2))
+            .replace(tzinfo=datetime.timezone.utc))
+        anti_t1 = ts.from_datetime(
+            (anti_estimate + datetime.timedelta(hours=2))
+            .replace(tzinfo=datetime.timezone.utc))
+        try:
+            # find_transits returns upper transits; lower = minimum altitude crossing
+            # Use almanac.find_discrete with meridian_transits to get lower (event=0)
+            # Build a temporary single-body ephemeris position approach:
+            # Simplest reliable method: sample altitude in ±2h window, find minimum
+            n = 48  # 5-min steps over 4 hours
+            step = (anti_t1.tt - anti_t0.tt) / n
+            best_alt = 999.0
+            best_tt  = None
+            for i in range(n + 1):
+                tt = anti_t0.tt + i * step
+                t_s = ts.tt_jd(tt)
+                alt, _, _ = observer.at(t_s).observe(star_obj).apparent().altaz()
+                if alt.degrees < best_alt:
+                    best_alt = alt.degrees
+                    best_tt  = tt
+            # Ternary refine for minimum
+            lo, hi = max(anti_t0.tt, best_tt - step), min(anti_t1.tt, best_tt + step)
+            for _ in range(40):
+                span = hi - lo
+                if span < 1e-6:
+                    break
+                m1, m2 = lo + span/3, hi - span/3
+                a1 = observer.at(ts.tt_jd(m1)).observe(star_obj).apparent().altaz()[0].degrees
+                a2 = observer.at(ts.tt_jd(m2)).observe(star_obj).apparent().altaz()[0].degrees
+                if a1 < a2:
+                    hi = m2
+                else:
+                    lo = m1
+            antitransit_utc = ts.tt_jd((lo + hi) / 2).utc_datetime()
+        except Exception:
+            antitransit_utc = None
+
+    # Rise and set: search the full 48h window (prev-day noon → next-day noon)
+    # so rises that occurred before local midnight are captured.
+    try:
+        rt, rf = almanac.find_risings( observer, star_obj, t0_ext, t1_36,
+                                       horizon_degrees=horizon_deg)
+        st, sf = almanac.find_settings(observer, star_obj, t0_ext, t1_36,
+                                       horizon_degrees=horizon_deg)
+    except Exception:
+        rt, rf, st, sf = [], [], [], []
+
+    real_rises = [t.utc_datetime() for t, f in zip(rt, rf) if f]
+    real_sets  = [t.utc_datetime() for t, f in zip(st, sf) if f]
+
+    # Arc-pair rise/set around upper transit
+    if transit_utc:
+        rises_before = [r for r in real_rises if r <= transit_utc]
+        sets_after   = [s for s in real_sets  if s >  transit_utc]
+        rise_utc = rises_before[-1] if rises_before else None
+        set_utc  = sets_after[0]    if sets_after   else None
+    else:
+        rise_utc = real_rises[0] if real_rises else None
+        set_utc  = real_sets[0]  if real_sets  else None
+
+    # Circumpolar / never-rises
+    if rise_utc is None and set_utc is None:
+        t_noon = ts.from_datetime(
+            datetime.datetime(date.year, date.month, date.day, 12, 0, 0, tzinfo=tz)
+            .astimezone(datetime.timezone.utc))
+        alt, _, _ = observer.at(t_noon).observe(star_obj).apparent().altaz()
+        status = "circumpolar" if alt.degrees > horizon_deg else "never"
+    else:
+        status = "normal"
+
+    return {
+        "rise":        rise_utc,
+        "transit":     transit_utc,
+        "antitransit": antitransit_utc,
+        "set_":        set_utc,
+        "status":      status,
+    }
+
+
+import math as _math
+
+def _ecl_lon_to_star(ecl_lon_deg):
+    """
+    Return a Skyfield Star at ecliptic latitude 0, ecliptic longitude ecl_lon_deg.
+    Converts to J2000 RA/Dec using mean obliquity 23.43929111 deg.
+    """
+    lon_r = _math.radians(ecl_lon_deg % 360.0)
+    eps   = _math.radians(23.43929111)
+    x_eq  =  _math.cos(lon_r)
+    y_eq  =  _math.sin(lon_r) * _math.cos(eps)
+    z_eq  =  _math.sin(lon_r) * _math.sin(eps)
+    ra_rad  = _math.atan2(y_eq, x_eq) % (2 * _math.pi)
+    dec_rad = _math.asin(max(-1.0, min(1.0, z_eq)))
+    return Star(ra_hours=_math.degrees(ra_rad) / 15.0,
+                dec_degrees=_math.degrees(dec_rad))
+
+
+def _compute_events(star, observer, earth, ts, tz, date):
+    """
+    Compute rise, transit, antitransit, set for a Star object on `date`.
+    Returns dict: rise, transit, antitransit, set_, status  (UTC datetimes).
+    Uses 48h rise/set window (prev noon to next noon) and 36h transit window.
+    """
+    horizon_deg = -0.5667
+    UTC = datetime.timezone.utc
+
+    local_start     = datetime.datetime(date.year, date.month, date.day, 0, 0, 0, tzinfo=tz)
+    local_start_ext = local_start - datetime.timedelta(hours=12)
+    local_end36     = local_start + datetime.timedelta(hours=36)
+    local_end24     = local_start + datetime.timedelta(hours=24) - datetime.timedelta(seconds=1)
+
+    t0     = ts.from_datetime(local_start.astimezone(UTC))
+    t0_ext = ts.from_datetime(local_start_ext.astimezone(UTC))
+    t1_36  = ts.from_datetime(local_end36.astimezone(UTC))
+    t1_24  = ts.from_datetime(local_end24.astimezone(UTC))
+
+    # Upper transit
+    transit_utc = None
+    try:
+        trans = almanac.find_transits(observer, star, t0, t1_36)
+        if len(trans) > 0:
+            transit_utc = trans[0].utc_datetime()
+    except Exception:
+        pass
+    if transit_utc is None:
+        transit_tt, _ = find_star_transit(star, observer, ts, t0, t1_24)
+        if transit_tt:
+            transit_utc = ts.tt_jd(transit_tt).utc_datetime()
+
+    # Antitransit: minimum altitude ~11h58m02s after upper transit
+    antitransit_utc = None
+    if transit_utc is not None:
+        est = transit_utc + datetime.timedelta(hours=11, minutes=58, seconds=2)
+        at0 = ts.from_datetime((est - datetime.timedelta(hours=2)).replace(tzinfo=UTC))
+        at1 = ts.from_datetime((est + datetime.timedelta(hours=2)).replace(tzinfo=UTC))
+        try:
+            n    = 48
+            step = (at1.tt - at0.tt) / n
+            best_alt, best_tt = 999.0, None
+            for i in range(n + 1):
+                tt  = at0.tt + i * step
+                alt = observer.at(ts.tt_jd(tt)).observe(star).apparent().altaz()[0].degrees
+                if alt < best_alt:
+                    best_alt, best_tt = alt, tt
+            lo = max(at0.tt, best_tt - step)
+            hi = min(at1.tt, best_tt + step)
+            for _ in range(40):
+                span = hi - lo
+                if span < 1e-6: break
+                m1, m2 = lo + span/3, hi - span/3
+                a1 = observer.at(ts.tt_jd(m1)).observe(star).apparent().altaz()[0].degrees
+                a2 = observer.at(ts.tt_jd(m2)).observe(star).apparent().altaz()[0].degrees
+                if a1 < a2: hi = m2
+                else:       lo = m1
+            antitransit_utc = ts.tt_jd((lo + hi) / 2).utc_datetime()
+        except Exception:
+            pass
+
+    # Rise and set (48h window)
+    try:
+        rt, rf = almanac.find_risings( observer, star, t0_ext, t1_36,
+                                       horizon_degrees=horizon_deg)
+        st, sf = almanac.find_settings(observer, star, t0_ext, t1_36,
+                                       horizon_degrees=horizon_deg)
+    except Exception:
+        rt, rf, st, sf = [], [], [], []
+
+    real_rises = [t.utc_datetime() for t, f in zip(rt, rf) if f]
+    real_sets  = [t.utc_datetime() for t, f in zip(st, sf) if f]
+
+    if transit_utc:
+        rises_before = [r for r in real_rises if r <= transit_utc]
+        sets_after   = [s for s in real_sets  if s >  transit_utc]
+        rise_utc = rises_before[-1] if rises_before else None
+        set_utc  = sets_after[0]    if sets_after   else None
+    else:
+        rise_utc = real_rises[0] if real_rises else None
+        set_utc  = real_sets[0]  if real_sets  else None
+
+    if rise_utc is None and set_utc is None:
+        t_noon = ts.from_datetime(
+            datetime.datetime(date.year, date.month, date.day, 12, 0, 0, tzinfo=tz)
+            .astimezone(UTC))
+        alt = observer.at(t_noon).observe(star).apparent().altaz()[0].degrees
+        status = "circumpolar" if alt > horizon_deg else "never"
+    else:
+        status = "normal"
+
+    return {"rise": rise_utc, "transit": transit_utc,
+            "antitransit": antitransit_utc, "set_": set_utc, "status": status}
+
+
+def _print_risings_table(title, rows, date, tz, night_start, night_end, sun_up_at):
+    """Shared printer for all risings tables."""
+    UTC = datetime.timezone.utc
+
+    def ttag(dt):
+        if dt is None: return "   "
+        return "[D]" if sun_up_at(dt) else "[N]"
+
+    def u(dt):
+        if dt is None: return None
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+    RW = dict(body=15, rise=5, transit=9, set_=6, anti=9, nvis=5, end=5)
+
+    def fmt_row(body, rise, transit, set_, anti, nvis, end, note=""):
+        return (f"  {body:<{RW['body']}} {rise:>{RW['rise']}}"
+                f" {transit:>{RW['transit']}} {set_:>{RW['set_']}}"
+                f" {anti:>{RW['anti']}}  {nvis:>{RW['nvis']}}  {end:>{RW['end']}}"
+                + (f"  {note}" if note else ""))
+
+    hdr = fmt_row("BODY", "RISE", "TRANSIT", "SET", "ANTITRANS", "NVIS", "END")
+    bar = "-" * len(hdr)
+    w   = len(bar)
+
+    print()
+    print()
+    print("=" * w)
+    print(f"  {title}  --  {date.strftime('%A, %B %d, %Y')}")
+    print("=" * w)
+    print(hdr)
+    print(bar)
+
+    ns = u(night_start)
+    ne = u(night_end)
+
+    for r in rows:
+        if r["status"] == "circumpolar":
+            rise_str = set_str = " ----"
+            transit_str = f"{ttag(r['transit'])}{fmt_time(r['transit'], tz)}"                           if r["transit"] else "  ----   "
+            anti_str    = f"{ttag(r.get('antitransit'))}{fmt_time(r.get('antitransit'), tz)}"                           if r.get("antitransit") else "  ----  "
+            nvis_str = end_str = " ----"
+            note = "(*) circumpolar"
+        elif r["status"] == "never":
+            rise_str = " ----"; set_str = " -----"
+            transit_str = "  ----   "; anti_str = "  ----  "
+            nvis_str = end_str = " ----"
+            note = "(-) never rises"
+        else:
+            rise_str    = fmt_time(r["rise"], tz) if r["rise"] else " ----"
+            set_str     = fmt_time(r["set_"], tz) if r["set_"] else " -----"
+            transit_str = f"{ttag(r['transit'])}{fmt_time(r['transit'], tz)}"                           if r["transit"] else "  ----   "
+            anti_str    = f"{ttag(r.get('antitransit'))}{fmt_time(r.get('antitransit'), tz)}"                           if r.get("antitransit") else "  ----  "
+            note = ""
+            ru = u(r["rise"]); su = u(r["set_"])
+            if ru and su and ns and ne:
+                if su < ru: su += datetime.timedelta(days=1)
+                vs = max(ru, ns); ve = min(su, ne)
+                nvis_str = fmt_time(vs, tz) if ve > vs else " ----"
+                end_str  = fmt_time(ve, tz) if ve > vs else " ----"
+            else:
+                nvis_str = end_str = " ----"
+
+        print(fmt_row(r["body"], rise_str, transit_str, set_str,
+                      anti_str, nvis_str, end_str, note))
+
+    print(bar)
+    print(f"  [D]/[N]  = transit during daytime / nighttime")
+    print(f"  NVIS/END = night visibility window (overlap with sunset to sunrise)")
+    print(f"  *        = Behenian fixed star")
+    print()
+    print()
+    print("=" * w)
+    print()
+    print()
+
+
+def _sun_up_fn(sunrise_utc, sunset_utc, observer, sun_body, ts):
+    """Return a sun_up_at(dt_utc) closure."""
+    def sun_up_at(dt_utc):
+        if dt_utc is None: return None
+        UTC = datetime.timezone.utc
+        dt = dt_utc if dt_utc.tzinfo else dt_utc.replace(tzinfo=UTC)
+        if sunrise_utc is not None and sunset_utc is not None:
+            sr = sunrise_utc if sunrise_utc.tzinfo else sunrise_utc.replace(tzinfo=UTC)
+            ss = sunset_utc  if sunset_utc.tzinfo  else sunset_utc.replace( tzinfo=UTC)
+            return sr <= dt <= ss
+        t_c = ts.from_datetime(dt)
+        return observer.at(t_c).observe(sun_body).apparent().altaz()[0].degrees > -0.8333
+    return sun_up_at
+
+
+def _get_night_info(eph, ts, date, observer, topos, tz):
+    """Compute sunrise, sunset, and night window for the given date."""
+    sun_body    = eph[SKYFIELD_NAMES["Sun"]]
+    local_start = datetime.datetime(date.year, date.month, date.day, 0, 0, 0, tzinfo=tz)
+    local_end   = datetime.datetime(date.year, date.month, date.day, 23, 59, 59, tzinfo=tz)
+    t0s = ts.from_datetime(local_start.astimezone(datetime.timezone.utc))
+    t1s = ts.from_datetime(local_end.astimezone(datetime.timezone.utc))
+    sr_t, sr_f = almanac.find_risings( observer, sun_body, t0s, t1s, horizon_degrees=-0.8333)
+    ss_t, ss_f = almanac.find_settings(observer, sun_body, t0s, t1s, horizon_degrees=-0.8333)
+    sunrise_utc = next((t.utc_datetime() for t, f in zip(sr_t, sr_f) if f), None)
+    sunset_utc  = next((t.utc_datetime() for t, f in zip(ss_t, ss_f) if f), None)
+    ns, ne = night_window(sunrise_utc, sunset_utc, date, tz, ts, observer, sun_body)
+    sun_up_at = _sun_up_fn(sunrise_utc, sunset_utc, observer, sun_body, ts)
+    return ns, ne, sun_up_at
+
+
+def print_zodiac_risings_report(eph, ts, date, lat, lon, tz):
+    """
+    Print rising/transit/set/antitransit for zodiac signs and IAU constellations.
+
+    For each sign/constellation:
+      RISE      = when leading (start) boundary ecliptic point crosses horizon
+      TRANSIT   = when midpoint ecliptic point culminates
+      SET       = when trailing (end) boundary ecliptic point sets
+      ANTITRANS = midpoint at lowest (~11h58m after transit)
+      NVIS/END  = overlap with night window
+    """
+    lon_sign = E if lon >= 0 else -E
+    topos    = wgs84.latlon(lat * N, abs(lon) * lon_sign)
+    observer = eph["earth"] + topos
+    earth    = eph["earth"]
+
+    night_start, night_end, sun_up_at = _get_night_info(eph, ts, date, observer, topos, tz)
+
+    def make_rows(entries):
+        rows = []
+        for label, start_lon, mid_lon, end_lon in entries:
+            ev_rise    = _compute_events(_ecl_lon_to_star(start_lon), observer, earth, ts, tz, date)
+            ev_transit = _compute_events(_ecl_lon_to_star(mid_lon),   observer, earth, ts, tz, date)
+            ev_set     = _compute_events(_ecl_lon_to_star(end_lon),   observer, earth, ts, tz, date)
+            rows.append({
+                "body":        label,
+                "rise":        ev_rise["rise"],
+                "transit":     ev_transit["transit"],
+                "antitransit": ev_transit["antitransit"],
+                "set_":        ev_set["set_"],
+                "status":      ev_transit["status"],
+            })
+        return rows
+
+    # Tropical zodiac: 12 equal 30 degree signs
+    zodiac_entries = [
+        (name, start % 360, (start + 15) % 360, end % 360)
+        for name, start, end in ZODIAC
+    ]
+    _print_risings_table(
+        "ZODIAC SIGN RISINGS (tropical / astrological)",
+        make_rows(zodiac_entries), date, tz, night_start, night_end, sun_up_at)
+
+    # IAU ecliptic constellations: 13 unequal astronomical boundaries
+    iau_entries = []
+    for i, (start, name) in enumerate(IAU_ECL_BOUNDARIES):
+        end = IAU_ECL_BOUNDARIES[i + 1][0] if i + 1 < len(IAU_ECL_BOUNDARIES) else 360.0
+        iau_entries.append((name, start, (start + end) / 2.0, end))
+    _print_risings_table(
+        "IAU CONSTELLATION RISINGS (astronomical)",
+        make_rows(iau_entries), date, tz, night_start, night_end, sun_up_at)
+
+
+
+def print_risings_report(eph, ts, date, lat, lon, tz,
+                          include_behenian=False, include_brightest=False):
+    """
+    Print risings table for fixed stars (Behenian and/or brightest).
+    Only prints when include_behenian or include_brightest is True.
+    Planets are in the main positions table; zodiac/constellation risings
+    are in print_zodiac_risings_report.
+    """
+    if not include_behenian and not include_brightest:
+        return
+
+    lon_sign = E if lon >= 0 else -E
+    topos    = wgs84.latlon(lat * N, abs(lon) * lon_sign)
+    observer = eph["earth"] + topos
+    earth    = eph["earth"]
+
+    night_start, night_end, sun_up_at = _get_night_info(eph, ts, date, observer, topos, tz)
+
+    rows = []
+    seen = set()
+
+    def add_stars(star_list):
+        for entry in star_list:
+            if len(entry) == 3:
+                star_name, _, star_obj = entry
+            else:
+                star_name, star_obj = entry[0], entry[-1]
+            if star_obj is None or star_name in seen:
+                continue
+            seen.add(star_name)
+            ev = _compute_events(star_obj, observer, earth, ts, tz, date)
+            rows.append({
+                "body":        star_name,
+                "rise":        ev["rise"],
+                "transit":     ev["transit"],
+                "antitransit": ev["antitransit"],
+                "set_":        ev["set_"],
+                "status":      ev["status"],
+            })
+
+    behenian_names = set()
+    if include_behenian:
+        beh_list = [(n, 0.0, s) for n, s in get_behenian_stars()]
+        add_stars(beh_list)
+        behenian_names = {n for n, _, _ in beh_list}
+    if include_brightest:
+        add_stars(get_brightest_stars())
+
+    # Mark Behenian stars with * in the body field
+    for r in rows:
+        if r["body"] in behenian_names:
+            r["body"] = r["body"] + " *"
+
+    if not rows:
+        return
+
+    UTC = datetime.timezone.utc
+    def sort_key(r):
+        if r["status"] == "circumpolar":
+            return (0, datetime.datetime.min.replace(tzinfo=UTC))
+        if r["status"] == "never":
+            return (2, datetime.datetime.max.replace(tzinfo=UTC))
+        rise = r["rise"]
+        if rise is None:
+            return (1, datetime.datetime.max.replace(tzinfo=UTC))
+        return (1, rise if rise.tzinfo else rise.replace(tzinfo=UTC))
+
+    rows.sort(key=sort_key)
+    _print_risings_table(
+        "STAR RISINGS & SETTINGS",
+        rows, date, tz, night_start, night_end, sun_up_at)
+
+
 def print_eclipse_report(eph, ts, start_date, lat, lon, tz):
     """Print next partial and total eclipses (lunar and solar)."""
     lon_sign = E if lon >= 0 else -E
@@ -2916,9 +3403,9 @@ def build_daily_json(eph, ts, date, lat, lon, tz):
         bodies_rx[name]  = retrograde
 
     conjunctions = [
-        {"body_a": a, "body_b": b, "separation_deg": diff,
+        {"body_a": a, "body_b": b, "separation_deg": diff, "aspect": aspect,
          "tight": diff <= 3.0}
-        for a, b, diff in check_conjunctions(bodies_lon)
+        for a, b, diff, aspect in check_conjunctions(bodies_lon)
     ]
 
     return {
@@ -3116,21 +3603,195 @@ def build_astronomical_night_json(eph, ts, start_date, lat, lon, tz):
     }
 
 
+def build_brightest_json(eph, ts, date, lat, lon, tz):
+    """Return brightest-stars aspects as a list for --json output."""
+    lon_sign = E if lon >= 0 else -E
+    topos    = wgs84.latlon(lat * N, abs(lon) * lon_sign)
+    observer = eph["earth"] + topos
+    earth    = eph["earth"]
+
+    local_noon = datetime.datetime(date.year, date.month, date.day, 12, 0, 0, tzinfo=tz)
+    t_noon     = ts.from_datetime(local_noon.astimezone(datetime.timezone.utc))
+
+    sun_lon, _, _ = get_body_position(eph, ts, "Sun", t_noon, observer)
+    stars = get_brightest_stars()
+    planets_list = ["Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn"]
+
+    rows = []
+    for star_name, ecl_lat, star_obj in stars:
+        if star_obj is None:
+            continue
+        can_conjunct = abs(ecl_lat) <= BRIGHTEST_ECL_LIMIT
+        star_lon = behenian_ecl_lon(star_obj, earth, ts, t_noon)
+        s_astr   = earth.at(t_noon).observe(star_obj).apparent()
+        star_sun_sep = _bright_star_sun_sep(star_obj, earth, ts, t_noon, sun_lon)
+        vis = "night" if star_sun_sep > 15.0 else "solar glare"
+
+        aspects = []
+        for planet_name in planets_list:
+            ecl_lon, _, _ = get_body_position(eph, ts, planet_name, t_noon, observer)
+            p_astr  = earth.at(t_noon).observe(eph[SKYFIELD_NAMES[planet_name]]).apparent()
+            ang_sep = p_astr.separation_from(s_astr).degrees
+            lon_sep = ecl_separation(ecl_lon, star_lon)
+            if lon_sep > BRIGHTEST_WARN:
+                continue
+            in_ang_orb = ang_sep <= BRIGHTEST_ORB
+            in_lon_orb = lon_sep <= BRIGHTEST_ORB
+            if in_ang_orb:
+                status = "ORB"
+                approach_local = None
+            elif in_lon_orb:
+                status = "LONG ORB"
+                approach_local = None
+            else:
+                approach_dt = find_conjunction_time(
+                    planet_name, star_name, date, eph, ts, observer, topos, tz)
+                if approach_dt is None:
+                    continue
+                status = "approaching"
+                approach_local = _fmt_local(approach_dt, tz)
+            aspects.append({
+                "planet":        planet_name,
+                "ang_sep_deg":   round(ang_sep, 2),
+                "lon_sep_deg":   round(lon_sep, 2),
+                "status":        status,
+                "approach_local": approach_local,
+            })
+
+        if aspects:
+            b_sign    = zodiac_sign(star_lon)
+            b_const   = star_true_constellation(star_obj, earth, ts, t_noon)
+            b_consign, _ = astronomical_constellation(star_lon)
+            rows.append({
+                "star":          star_name,
+                "sign":          b_sign,
+                "constellation": b_const,
+                "const_sign":    b_consign,
+                "visible":       vis,
+                "aspects":       aspects,
+            })
+    return rows
+
+
+def build_risings_json(eph, ts, date, lat, lon, tz,
+                        include_behenian=False, include_brightest=False):
+    """
+    Return rising/transit/set/antitransit data for --json output.
+    Includes zodiac signs, IAU constellations, and optionally stars.
+    """
+    lon_sign = E if lon >= 0 else -E
+    topos    = wgs84.latlon(lat * N, abs(lon) * lon_sign)
+    observer = eph["earth"] + topos
+    earth    = eph["earth"]
+
+    _, _, sun_up_at = _get_night_info(eph, ts, date, observer, topos, tz)
+
+    def ev_to_dict(ev, label, kind):
+        def fl(dt):
+            return _fmt_local(dt, tz) if dt else None
+        return {
+            "body":        label,
+            "kind":        kind,
+            "rise":        fl(ev["rise"]),
+            "transit":     fl(ev["transit"]),
+            "antitransit": fl(ev.get("antitransit")),
+            "set":         fl(ev["set_"]),
+            "status":      ev["status"],
+        }
+
+    out = {}
+
+    # Zodiac signs
+    zodiac_rows = []
+    for name, start, end in ZODIAC:
+        mid = (start + 15) % 360
+        ev_r = _compute_events(_ecl_lon_to_star(start % 360), observer, earth, ts, tz, date)
+        ev_t = _compute_events(_ecl_lon_to_star(mid),         observer, earth, ts, tz, date)
+        ev_s = _compute_events(_ecl_lon_to_star(end % 360),   observer, earth, ts, tz, date)
+        zodiac_rows.append({
+            "body":        name,
+            "kind":        "zodiac_sign",
+            "rise":        _fmt_local(ev_r["rise"],    tz),
+            "transit":     _fmt_local(ev_t["transit"], tz),
+            "antitransit": _fmt_local(ev_t.get("antitransit"), tz),
+            "set":         _fmt_local(ev_s["set_"],    tz),
+            "status":      ev_t["status"],
+        })
+    out["zodiac_risings"] = zodiac_rows
+
+    # IAU constellations
+    iau_rows = []
+    for i, (start, name) in enumerate(IAU_ECL_BOUNDARIES):
+        end = IAU_ECL_BOUNDARIES[i + 1][0] if i + 1 < len(IAU_ECL_BOUNDARIES) else 360.0
+        mid = (start + end) / 2.0
+        ev_r = _compute_events(_ecl_lon_to_star(start), observer, earth, ts, tz, date)
+        ev_t = _compute_events(_ecl_lon_to_star(mid),   observer, earth, ts, tz, date)
+        ev_s = _compute_events(_ecl_lon_to_star(end),   observer, earth, ts, tz, date)
+        iau_rows.append({
+            "body":        name,
+            "kind":        "iau_constellation",
+            "rise":        _fmt_local(ev_r["rise"],    tz),
+            "transit":     _fmt_local(ev_t["transit"], tz),
+            "antitransit": _fmt_local(ev_t.get("antitransit"), tz),
+            "set":         _fmt_local(ev_s["set_"],    tz),
+            "status":      ev_t["status"],
+        })
+    out["constellation_risings"] = iau_rows
+
+    # Stars
+    if include_behenian or include_brightest:
+        star_rows = []
+        seen = set()
+        def add_stars(star_list):
+            for entry in star_list:
+                if len(entry) == 3:
+                    star_name, _, star_obj = entry
+                else:
+                    star_name, star_obj = entry[0], entry[-1]
+                if star_obj is None or star_name in seen:
+                    continue
+                seen.add(star_name)
+                ev = _compute_events(star_obj, observer, earth, ts, tz, date)
+                star_rows.append({
+                    "body":        star_name,
+                    "kind":        "star",
+                    "rise":        _fmt_local(ev["rise"],    tz),
+                    "transit":     _fmt_local(ev["transit"], tz),
+                    "antitransit": _fmt_local(ev.get("antitransit"), tz),
+                    "set":         _fmt_local(ev["set_"],    tz),
+                    "status":      ev["status"],
+                })
+        if include_behenian:
+            add_stars([(n, 0.0, s) for n, s in get_behenian_stars()])
+        if include_brightest:
+            add_stars(get_brightest_stars())
+        out["star_risings"] = star_rows
+
+    return out
+
+
 def output_json(args, eph, ts, start_date, lat, lon, tz):
     """Collect all requested reports into one JSON object and print it."""
     out = {}
 
-    # Build one entry per --days; each entry can include behenian aspects and night transit
+    # Build one entry per --days
     daily = []
     for i in range(args.days):
         d = start_date + datetime.timedelta(days=i)
         entry = build_daily_json(eph, ts, d, lat, lon, tz)
         if args.behenian:
             entry["behenian"] = build_behenian_json(eph, ts, d, lat, lon, tz)["aspects"]
+        if args.brightest:
+            entry["brightest"] = build_brightest_json(eph, ts, d, lat, lon, tz)
         if args.nighttransit:
             entry["night_transit"] = build_nighttransit_json(eph, ts, d, lat, lon, tz)
             if args.behenian:
                 entry["behenian_night"] = build_behenian_night_json(eph, ts, d, lat, lon, tz)["stars"]
+        if args.risings:
+            entry["risings"] = build_risings_json(
+                eph, ts, d, lat, lon, tz,
+                include_behenian=args.behenian,
+                include_brightest=args.brightest)
         daily.append(entry)
     out["almanac"] = daily
 
@@ -3186,6 +3847,8 @@ Ephemeris:   de421.bsp (~17MB, downloaded automatically on first run)
                         help="Show brightest named stars and planetary conjunctions")
     parser.add_argument("--equinoxes",      action="store_true", default=False,
                         help="Show next equinoxes and solstices with solar noon and moon phase")
+    parser.add_argument("--risings",        action="store_true", default=False,
+                        help="Show risings, transits, and settings for planets and stars")
     parser.add_argument("--json",          action="store_true", default=False,
                         help="Output all requested reports as a single JSON object")
     args = parser.parse_args()
@@ -3224,6 +3887,11 @@ Ephemeris:   de421.bsp (~17MB, downloaded automatically on first run)
             print_behenian_report(eph, ts, d, lat, lon, tz)
         if args.brightest:
             print_brightest_report(eph, ts, d, lat, lon, tz)
+        if args.risings:
+            print_zodiac_risings_report(eph, ts, d, lat, lon, tz)
+            print_risings_report(eph, ts, d, lat, lon, tz,
+                                 include_behenian=args.behenian,
+                                 include_brightest=args.brightest)
         if args.nighttransit:
             print_night_transit_report(eph, ts, d, lat, lon, tz)
             if args.behenian:
