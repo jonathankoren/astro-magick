@@ -39,9 +39,33 @@ DE421 covers 1900–2053-10-09. Eclipse scan hard-stops at 2053-10-01.
 
 ---
 
+## Module-level constants
+
+  CONFIG_PATH         pathlib.Path("astro_magick.cfg")
+  DEFAULT_CONFIG      Default INI content written on first run
+  ZODIAC              List of (name, start_lon, end_lon) for 12 tropical signs
+  IAU_ECL_BOUNDARIES  List of (start_lon, name) for the 13 IAU ecliptic-crossing
+                      constellations (including Ophiuchus, and Pisces listed twice:
+                      once at 0° and once at 351.65° for the wrap-around segment)
+  BEHENIAN_HIP        List of (name, HIP) for 16 Behenian stars
+  BRIGHTEST_STARS     List of (name, HIP, ecl_lat_deg) for 76 bright named stars
+  BRIGHTEST_ECL_LIMIT = 10.0°  — threshold for ° marker (planets reach up to ~8.5°)
+  BRIGHTEST_WARN      = 20.0°  — show approaching within this longitude separation
+  BRIGHTEST_ORB       =  6.0°  — "in orb" threshold
+  BEHENIAN_ORB        =  6.0°  — Behenian in-orb threshold
+  BEHENIAN_WARN       = 20.0°  — show Behenian approaching within this
+  SKYFIELD_NAMES      Dict mapping planet names to Skyfield body strings
+  PLANET_SYMBOLS      Dict mapping planet names to Unicode glyphs
+  IAU_CONST_NAMES     Dict mapping 3-letter IAU abbreviations to full names (88)
+
+Note: CONFIG_PATH and DEFAULT_CONFIG were previously inside the deleted
+print_astronomical_report — they are now correctly at module level.
+
+---
+
 ## Configuration file
 
-`astro_magick.cfg` — created with defaults on first run if absent.
+`astro_magick.cfg` in the current directory. Created with defaults on first run.
 
 ```ini
 [location]
@@ -64,16 +88,13 @@ CLI flags `--lat`, `--lon`, `--timezone` override the config file.
   --timezone      IANA timezone name
   --date          Start date YYYY-MM-DD (default: today)
   --days N        Number of consecutive daily reports (default: 1)
-  --nighttransit  Next night-time peak for each planet + Behenian star peaks (if --behenian)
-  --behenian      Behenian fixed star aspects; with --nighttransit adds star peak table
+  --nighttransit  Next night-time peak for each planet + Behenian peaks (if --behenian)
+  --behenian      Behenian fixed star aspects; with --nighttransit adds peak table
   --brightest     Brightest named stars and planetary conjunctions
   --risings       Zodiac/constellation/star risings, transits, and settings
   --eclipses      Next partial and total lunar/solar eclipses (up to 2053)
   --equinoxes     Next equinoxes and solstices with solar noon and moon phase
   --json          All requested reports as a single JSON object to stdout
-
-All status/error messages go to stderr; stdout is clean for piping.
-There is no --astronomical flag; IAU constellation data is in the main table.
 
 ---
 
@@ -84,54 +105,63 @@ Columns: BODY | SIGN | DEG | Rx | CONSTELLATION | RISE | TRANSIT | SET | ANTITRA
   SIGN           Tropical zodiac sign
   DEG            Degrees within sign (0.0–29.9)
   Rx             " Rx" if retrograde
-  CONSTELLATION  IAU constellation + % through it (ecliptic-longitude-based)
+  CONSTELLATION  IAU constellation + % (ecliptic-longitude-based, 13 constellations)
+  RISE           Local rise time. "<HH:MM" = rose previous evening before midnight
   TRANSIT        [D] = Sun up, [N] = Sun down
-  NVIS/END       Night visibility window (overlap of rise→set with sunset→sunrise)
+  SET            May be next-day time for cross-midnight arcs
+  NVIS/END       Night visibility (overlap of rise→set with sunset→sunrise)
 
-SET may show a next-day time when the planet's arc crosses midnight.
+Footer: "< before RISE = body rose previous evening (before local midnight)"
 
-### find_events arc-pairing
+### find_events  (48h window, arc-pairing)
 
-Uses a 36h rise/set window. Finds today's transit first (24h), then selects
-last rise before transit and first set after transit to pair the correct arc.
+Rise/set: 48h window (prev-day noon → next-day noon) captures pre-midnight rises
+(e.g. Full Moon rising near sunset). Transit: strict 24h window.
+Arc-pairing: last rise ≤ transit, first set > transit.
 
 ### Night visibility cases
 
-  Rises during day, sets after midnight  → NVIS = sunset,    END = set time
-  Rises after sunset, sets after sunrise → NVIS = rise time, END = sunrise
-  Rises and sets entirely within night   → NVIS = rise time, END = set time
-  Rises and sets during day              → NVIS = ----,      END = ----
+  Rose before midnight, sets after sunrise  → NVIS = sunset,    END = set or sunrise
+  Rises after sunset, sets after sunrise    → NVIS = rise,      END = sunrise
+  Rises and sets within night               → NVIS = rise,      END = set
+  Rises and sets during day                 → NVIS = ----,      END = ----
 
 ---
 
-## CONJUNCTIONS & OPPOSITIONS
+## CONJUNCTIONS & OPPOSITIONS  (in main positions table)
 
-`check_conjunctions()` returns `(a, b, separation_deg, aspect)` 4-tuples.
-
-  conj  within threshold of 0° separation
-  opp   within threshold of 180° separation
-
-Separation is degrees from exact. Footer label: "CONJUNCTIONS & OPPOSITIONS".
+check_conjunctions() returns 4-tuples: (body_a, body_b, separation_deg, aspect)
+  aspect = "conj" (within threshold of 0°) or "opp" (within threshold of 180°)
+  separation_deg = degrees from exact
+JSON fields: body_a, body_b, separation_deg, aspect, tight (bool, ≤ 3°).
 
 ---
 
-## Three star column types
+## Star position columns  (SIGN / CONSTELLATION / CONST SIGN)
 
-All star tables show three position columns per star:
+All star tables show three position columns:
 
-  SIGN        Tropical zodiac sign from ecliptic longitude
-  CONSTELLATION  True IAU constellation via load_constellation_map() (2D RA/Dec)
-  CONST SIGN  Zodiac-style sign from ecliptic longitude (same degree as SIGN,
-              but named separately to distinguish from the true constellation)
+  SIGN          Tropical zodiac sign from ecliptic longitude
+  CONSTELLATION True IAU constellation via load_constellation_map() (2D RA/Dec)
+  CONST SIGN    Zodiac-style sign from the star's ecliptic longitude
 
 Example — Sirius: SIGN=Cancer, CONSTELLATION=Canis Major, CONST SIGN=Gemini.
 
-### star_true_constellation()
+star_true_constellation() uses Skyfield's load_constellation_map() (IAU 2D
+boundary data, B1875 epoch). Cached in _CONSTELLATION_AT after first call.
 
-Uses Skyfield's `load_constellation_map()` (IAU 2D boundary data, B1875 epoch)
-with `position_of_radec()`. Returns full name e.g. "Canis Major".
-Cached in `_CONSTELLATION_AT` after first call.
-Full abbreviation→name map in `IAU_CONST_NAMES` (88 constellations).
+CRITICAL: astronomical_constellation() (ecliptic-longitude-only) is for the
+planet CONSTELLATION column ONLY. Never use it for star constellation lookup.
+
+---
+
+## ° marker (near-ecliptic stars)
+
+Stars with |ecliptic latitude| ≤ BRIGHTEST_ECL_LIMIT (10°) are marked with °
+in their name column across all star tables. Planets reach up to ~8.5° from
+the ecliptic (Venus), so 10° is the correct threshold for "planets can pass nearby."
+The 6° orb is a separate concept (how close counts as "in orb") and is NOT
+what the ° marker represents.
 
 ---
 
@@ -139,8 +169,8 @@ Full abbreviation→name map in `IAU_CONST_NAMES` (88 constellations).
 
 Runs once per day. Columns: BODY | DATE | TIME | SIGN | DEG | CONSTELLATION | TYPE
 
-  transit     Meridian crossing falls within the night window
-  night peak  Transit is in daytime; shown value is highest point during darkness
+  transit     Meridian crossing falls within night window
+  night peak  Transit is daytime; shown is highest altitude during darkness
 
 Moon generates 3 rows: Moon (any phase), Full Moon (165–195°), New Moon (345–15°).
 
@@ -150,25 +180,22 @@ Moon generates 3 rows: Moon (any phase), Full Moon (165–195°), New Moon (345�
 
 ### Daily aspects table
 
-Columns: PLANET | STAR | SIGN | CONSTELLATION | CONST SIGN | SEP | STATUS | APPROACH | VISIBLE
+Column order (matches Brightest): STAR | SIGN | CONSTELLATION | CONST SIGN | PLANET | SEP | STATUS | APPROACH | VISIBLE
 
-Shows planets within 20° ecliptic longitude of a Behenian star AND approaching.
-Moving-away rows dropped. STATUS: "IN ORB <6 deg" or "approaching".
+All 16 Behenian stars get ° suffix (all are near the ecliptic by selection).
+Shows planets within 20° ecliptic longitude AND approaching. Moving-away dropped.
+  STATUS    "IN ORB  <6 deg" or "approaching"
+  APPROACH  Skyfield-computed local datetime of closest longitudinal approach
 
-### Conjunction time algorithm  (`find_conjunction_time`)
+Conjunction detection uses ecliptic longitude separation (not true angular).
+Sampling: every 6h across 366 days → global minimum → ternary refine (60 iter, ±2 days).
 
-Uses ecliptic longitude separation (not true angular). Samples every 6 hours
-across 366-day window, finds global minimum, ternary-refines (60 iter, ±2 days).
-Returns None if planet is moving away → row dropped.
+### Behenian star catalog  (16 stars, all HIP numbers)
 
-### Star catalog  (16 stars)
-
-  Algol         HIP 14576   Alcyone       HIP 17702   Aldebaran     HIP 21421
-  Capella       HIP 24608   Sirius        HIP 32349   Procyon       HIP 37279
-  Regulus       HIP 49669   Alkaid        HIP 67301   Algorab       HIP 59803
-  Spica         HIP 65474   Arcturus      HIP 69673   Alphecca      HIP 76267
-  Antares       HIP 80763   Vega          HIP 91262   Deneb Algedi  HIP 107556
-  Fomalhaut     HIP 113368
+  Algol HIP14576  Alcyone HIP17702  Aldebaran HIP21421  Capella HIP24608
+  Sirius HIP32349  Procyon HIP37279  Regulus HIP49669  Alkaid HIP67301
+  Algorab HIP59803  Spica HIP65474  Arcturus HIP69673  Alphecca HIP76267
+  Antares HIP80763  Vega HIP91262  Deneb Algedi HIP107556  Fomalhaut HIP113368
 
 ---
 
@@ -176,154 +203,135 @@ Returns None if planet is moving away → row dropped.
 
 Columns: STAR | DATE | TIME | TYPE | NEXT NIGHT TRANSIT | CONJ
 
+  TYPE               "transit" or "night peak"
+  NEXT NIGHT TRANSIT Next date+time meridian crossing falls in darkness (2yr scan)
+  CONJ               Planet within 6° ecliptic longitude at peak time
+
 ---
 
 ## BRIGHTEST STARS  (--brightest)
 
-76 named stars from Hipparcos, sorted by brightness. Runs once per day.
+76 named stars from Hipparcos. Runs once per day.
+Column order: STAR | SIGN | CONSTELLATION | CONST SIGN | PLANET | ANG SEP | LON SEP | STATUS | APPROACH | VISIBLE
 
-Columns: STAR | SIGN | CONSTELLATION | CONST SIGN | PLANET | ANG SEP | LON SEP | STATUS | APPROACH | VISIBLE
+  °        Near-ecliptic star (|β| ≤ 10°); planets can pass nearby
+  ANG SEP  True on-sky angular separation (accounts for latitude)
+  LON SEP  Ecliptic longitude separation only
+  ORB      ANG SEP ≤ 6° — real physical conjunction
+  LONG ORB LON SEP ≤ 6° but ANG SEP > 6° — same degree, not physically close
 
-  ANG SEP   True on-sky angular separation
-  LON SEP   Ecliptic longitude separation only
-  ORB       Within 6° by true angular separation (real conjunction)
-  LONG ORB  Within 6° by longitude only (planet on same degree, not physically close)
-
-Stars with no planet within 20° longitude are omitted entirely.
-Filtering uses longitude; status uses angular for ORB vs LONG ORB distinction.
-
-### Star catalog
-
-`BRIGHTEST_STARS` list: `(name, HIP, ecl_lat_deg)` for 76 stars.
-`BRIGHTEST_ECL_LIMIT = 10.0` — stars with |ecl_lat| > 10° cannot have true angular
-conjunction but still appear when a planet crosses their longitude (LONG ORB).
-Cached in `_BRIGHTEST_STAR_CACHE`; shares `_HIP_DF_CACHE` with Behenian.
+Stars with no planet within 20° longitude omitted entirely.
+_BRIGHTEST_STAR_CACHE and _HIP_DF_CACHE shared with Behenian (loaded once).
 
 ---
 
 ## RISINGS & SETTINGS  (--risings)
 
-Always prints two tables; star table only when --behenian or --brightest also given.
+Columns (all tables): BODY | RISE | TRANSIT | SET | ANTITRANS | NVIS | END
 
-### Columns (all three tables)
+  RISE      Leading boundary (sign/constellation) or star crosses horizon
+  TRANSIT   Midpoint or star culminates; [D]/[N] day/night tag
+  SET       Trailing boundary or star sets
+  ANTITRANS Lowest point (~11h58m02s after transit, found by altitude minimum)
+  NVIS/END  Night visibility overlap with sunset→sunrise
+  °         Star within 10° of ecliptic (near-ecliptic marker)
+  *         Behenian fixed star
 
-  BODY       Sign/constellation/star name
-  RISE       When leading boundary (or star) crosses the horizon
-  TRANSIT    When midpoint (or star) culminates; [D]=day [N]=night tag
-  SET        When trailing boundary (or star) sets
-  ANTITRANS  Lowest point (~11h58m after transit)
-  NVIS/END   Night visibility (overlap with sunset→sunrise)
+Always prints two tables; star table only when --behenian or --brightest active.
 
 ### Table 1: ZODIAC SIGN RISINGS (tropical / astrological)
 
-12 equal 30° signs. RISE = leading boundary ecliptic point rises; TRANSIT =
-midpoint (sign + 15°) culminates; SET = trailing boundary sets.
-Ecliptic points converted to J2000 RA/Dec via `_ecl_lon_to_star()`.
+12 equal 30° signs. RISE = leading boundary (sign_start°), TRANSIT = midpoint
+(sign_start + 15°), SET = trailing boundary. Uses _ecl_lon_to_star().
 
 ### Table 2: IAU CONSTELLATION RISINGS (astronomical)
 
-13 unequal IAU boundaries including Ophiuchus. Same logic, using IAU boundary
-longitudes from `IAU_ECL_BOUNDARIES`.
+13 IAU constellations (Ophiuchus included between Scorpius and Sagittarius).
+Pisces is merged from its two segments (351.65°→360° and 0°→28.687°) into one
+row: RISE at 351.65°, TRANSIT at ~10.2° (midpoint of the full span), SET at 28.687°.
+The first Pisces entry (0°) in IAU_ECL_BOUNDARIES is skipped; the second (351.65°)
+generates the merged row.
 
 ### Table 3: STAR RISINGS & SETTINGS
 
-Only printed when --behenian or --brightest is active. Uses 48h rise/set window
-(prev-day noon → next-day noon) to capture pre-midnight rises. Arc-paired
-against upper transit. Antitransit found by sampling altitude in ±2h window
-around upper_transit + 11h58m02s (half sidereal day).
+Only printed when --behenian or --brightest active. 48h rise/set window.
+Deduplicates when both flags active. Near-ecliptic stars get °; Behenian get *.
 
-### Key helper functions for risings
+### Risings helper functions
 
-  `_ecl_lon_to_star(lon)`        Star at ecliptic lat=0 for given longitude
-  `_compute_events(star, ...)`   Rise/transit/antitransit/set for any Star object
-  `_print_risings_table(...)`    Shared printer for all three tables
-  `_get_night_info(...)`         Sunrise/sunset/night_window + sun_up_at closure
-  `_sun_up_fn(...)`              Returns sun_up_at(dt_utc) closure
+  _ecl_lon_to_star(lon)          Star at ecliptic lat=0 for given longitude
+  _compute_events(star, ...)     Rise/transit/antitransit/set for any Star object
+  _print_risings_table(...)      Shared printer; extra_footer=() for optional notes
+  _get_night_info(...)           Sunrise/sunset/night_window + sun_up_at closure
+  _sun_up_fn(...)                Returns sun_up_at(dt_utc) closure
+  _star_rise_transit_set(...)    Thin wrapper calling _compute_events
 
 ---
 
-## EQUINOXES & SOLSTICES table  (--equinoxes)
+## EQUINOXES & SOLSTICES  (--equinoxes)
 
 Columns: EVENT | DATE | TIME | NOON | MOON PHASE | ILLUM
 
-Uses `almanac.seasons()` via `find_discrete`. Scans up to 3 years forward.
+Uses almanac.seasons() via find_discrete. Scans up to 3 years forward.
+JSON: out["equinoxes"] — list of 4 dicts.
 
 ---
 
-## --eclipses table
+## --eclipses
 
-Solar: uses `almanac.moon_phases()` to find every new moon (old find_discrete
-step_days=25 missed ~96% of new moons). Topocentric ternary search ±2 days.
-< 0.3° = Total/Annular,  < 1.5° = Partial.
+Solar: almanac.moon_phases() finds every new moon precisely. Topocentric ternary
+search ±2 days. < 0.3° = Total/Annular, < 1.5° = Partial.
+Lunar: skyfield.eclipselib.lunar_eclipses().
 
 ---
 
 ## --json output
 
-All per-day data in `out["almanac"]` — one entry per --days:
+Per-day in out["almanac"] (one entry per --days):
 
-  entry["planets"]        always — positions, rise/set, conjunctions
-  entry["behenian"]       --behenian — planet×star aspects
-  entry["brightest"]      --brightest — star entries with planet aspects
-  entry["night_transit"]  --nighttransit — next night peak per body
-  entry["behenian_night"] --behenian + --nighttransit — star peak table
-  entry["risings"]        --risings — zodiac_risings, constellation_risings,
-                          star_risings (if --behenian or --brightest)
+  entry["planets"]         always
+  entry["conjunctions"]    always — {body_a, body_b, separation_deg, aspect, tight}
+  entry["behenian"]        --behenian
+  entry["brightest"]       --brightest
+  entry["night_transit"]   --nighttransit
+  entry["behenian_night"]  --behenian + --nighttransit
+  entry["risings"]         --risings → {zodiac_risings, constellation_risings, star_risings?}
 
-Top-level keys:
-
-  out["almanac"]    always
-  out["eclipses"]   --eclipses
-  out["equinoxes"]  --equinoxes
-
-### conjunction JSON
-
-Each conjunction entry now has 4 fields: body_a, body_b, separation_deg, aspect
-("conj" or "opp"), tight (bool, separation ≤ 3°).
+Top-level: out["eclipses"], out["equinoxes"]
 
 ---
 
-## Alignment
-
-Column widths in dicts (W, NW, BW, RW, EW, RW_risings) shared between header
-and all rows via fmt_* closures. Key widths for long values:
-  const=20 fits "Triangulum Australe" (19 chars)
-  body=15 in risings tables fits "Kaus Australis" (14 chars)
-
----
-
-## Key functions (alphabetical)
+## Complete function list
 
   _bright_star_sun_sep()             Ecliptic lon separation between star and Sun
   _compute_events()                  Rise/transit/antitransit/set for any Star object
   _ecl_lon_to_star()                 Star at ecliptic lat=0 for given longitude
   _fmt_local()                       Format UTC datetime as local time string
   _get_night_info()                  Sunrise/sunset/night_window + sun_up_at closure
-  _get_night_window_for_day()        Sunset→sunrise helper for one calendar day
-  _print_risings_table()             Shared printer for all three risings tables
-  _star_rise_transit_set()           Wrapper calling _compute_events for Hipparcos stars
+  _get_night_window_for_day()        Sunset→sunrise for one calendar day
+  _print_risings_table()             Shared printer for all risings tables
+  _star_rise_transit_set()           Thin wrapper calling _compute_events
   _sun_up_fn()                       Returns sun_up_at(dt_utc) closure
   _utc_in_night()                    Check if UTC datetime falls in night window
   astronomical_constellation()       Ecliptic-lon IAU boundary → (name, pct)
-                                     For planet CONSTELLATION column only —
-                                     use star_true_constellation() for stars
+                                     Planet CONSTELLATION column ONLY
   behenian_aspects()                 Planet→star lon aspects; drops moving-away rows
   behenian_ecl_lon()                 Ecliptic lon of a Star object at time t
-  brightest_aspects()                (stub — logic inline in print_brightest_report)
-  build_behenian_json()              JSON for --behenian daily aspects
-  build_behenian_night_json()        JSON for --behenian --nighttransit star peaks
-  build_brightest_json()             JSON for --brightest star aspects
+  brightest_aspects()                Stub (logic inline in print_brightest_report)
+  build_behenian_json()              JSON for --behenian
+  build_behenian_night_json()        JSON for --behenian --nighttransit
+  build_brightest_json()             JSON for --brightest
   build_daily_json()                 JSON for one day's almanac entry
   build_eclipses_json()              JSON for --eclipses
-  build_equinox_json()               JSON for --equinoxes (4 seasonal events)
-  build_nighttransit_json()          JSON for --nighttransit (one day)
-  build_risings_json()               JSON for --risings (zodiac + IAU + optional stars)
-  check_conjunctions()               Planet pairs within threshold of conj (0°) or opp (180°)
+  build_equinox_json()               JSON for --equinoxes
+  build_nighttransit_json()          JSON for --nighttransit
+  build_risings_json()               JSON for --risings
+  check_conjunctions()               4-tuple (a, b, sep, aspect) planet pairs
   check_eclipses()                   Same-day eclipse warning for daily header
   ecl_separation()                   Shortest ecliptic longitude arc (0–180°)
-  find_conjunction_time()            Longitude-sampling actual conjunction datetime
+  find_conjunction_time()            Longitude-sampling conjunction datetime
   find_eclipses()                    Scan for lunar + solar eclipses
-  find_events()                      Rise, transit, set, nadir — with arc pairing
+  find_events()                      Rise/transit/set/nadir with 48h arc-pairing
   find_next_night_peak()             Night peak dispatcher for planets
   find_next_night_peak_moon_phase()  Moon night peak for arbitrary elongation range
   find_next_night_transit_outer()    Bulk transit scan for Mars/Jupiter/Saturn
@@ -331,14 +339,18 @@ and all rows via fmt_* closures. Key widths for long values:
   find_next_star_night_peak()        Night peak for a Behenian Star object
   find_next_star_night_transit()     Next nighttime transit for a Star object
   find_star_night_peak()             Highest point within one night window
-  find_star_transit()                Upper culmination of a star within a time window
-  get_behenian_stars()               Load/cache 16 Hipparcos Star objects (Behenian)
+  find_star_transit()                Upper culmination within a time window
+  fmt_dec()                          Format Dec as ±DD:MM:SS
+  fmt_ra()                           Format RA as HH:MM:SS
+  fmt_time()                         Format UTC datetime as local HH:MM
+  get_behenian_stars()               Load/cache 16 Hipparcos Star objects
   get_body_position()                Ecliptic lon, RA, Dec at given time
-  get_brightest_stars()              Load/cache 76 Hipparcos Star objects (brightest)
-  get_moon_phase()                   Phase name + illumination % from elongation
+  get_brightest_stars()              Load/cache 76 Hipparcos Star objects
+  get_moon_phase()                   Phase name + illumination %
   is_retrograde()                    Detect retrograde by sampling ecl lon ±6h
   load_config()                      Read astro_magick.cfg, create if missing
   load_ephemeris()                   Load DE421, download if missing
+  main()                             CLI entry point
   night_peak_altitude()              30-min sampling + ternary refinement
   night_window()                     Compute sunset → next-sunrise window
   output_json()                      Collect all reports into one JSON object
@@ -350,29 +362,25 @@ and all rows via fmt_* closures. Key widths for long values:
   print_equinox_report()             --equinoxes table
   print_night_transit_report()       --nighttransit planet table
   print_report()                     Daily positions table
-  print_risings_report()             --risings star table (Behenian/brightest only)
-  print_zodiac_risings_report()      --risings zodiac sign + IAU constellation tables
+  print_risings_report()             --risings star table
+  print_zodiac_risings_report()      --risings zodiac + IAU constellation tables
   star_alt_at()                      Altitude of a Star object at given TT JD
   star_true_constellation()          True IAU constellation via load_constellation_map()
   zodiac_sign()                      Tropical sign from ecliptic longitude
 
-Dead code (safe to remove):
-  print_astronomical_report()        Superseded by merged POSITIONS table
-  print_astronomical_night_report()  Superseded by merged NEXT NIGHT PEAK table
-  build_astronomical_json()          Superseded
-  build_astronomical_night_json()    Superseded
-
 ---
 
-## Accuracy
+## Accuracy notes
 
   Positions:    ~arcsecond (DE421 + Skyfield apparent place)
   Fixed stars:  Hipparcos proper-motion propagation to epoch
-  Rise/set:     Sun -0.8333°, Moon +0.125°, Planets/stars -0.5667°
+  Rise/set:     Sun -0.8333°, Moon +0.125°, Planets/stars -0.5667° horizon correction
   Retrograde:   ±6h finite difference on ecliptic longitude
   Eclipses:     Topocentric < 0.3° = total/annular; < 1.5° = partial
-  Conjunction:  6h longitude sampling + 60-iter ternary refine
+  Conjunction:  6h longitude sampling + 60-iter ternary refine (366-day scan)
   Arc pairing:  Transit (24h) → last-rise-before / first-set-after (48h window)
-  Antitransit:  upper_transit + 11h58m02s estimate, refined by altitude sampling
+  Antitransit:  transit + 11h58m02s estimate, refined by altitude minimum sampling
   Seasons:      almanac.seasons() via find_discrete
   Star const.:  load_constellation_map() — IAU 2D boundaries (B1875 epoch)
+  Prev-day rise: shown with < prefix; body rose before local midnight
+  ° marker:     |ecliptic lat| ≤ 10° (Venus reaches ~8.5°, so 10° gives safe margin)
