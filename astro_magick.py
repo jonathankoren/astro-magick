@@ -1241,6 +1241,12 @@ def print_report(eph, ts, date, lat, lon, tz):
             if diff <= 3.0:
                 line += "  [very tight]"
             print(line)
+            ap_text = format_approach(
+                aspect_approach(eph, ts, observer, a, b, aspect, t_noon), tz)
+            if ap_text:
+                print(f"        {ap_text}")
+        print("  closing/widening = nearing or leaving exact, as of local noon;")
+        print("  'true offset' = actual on-sky distance from exact (includes latitude)")
 
     print()
     print()
@@ -3107,6 +3113,460 @@ def print_risings_report(eph, ts, date, lat, lon, tz,
         ))
 
 
+# ─────────────────────────────────────────────
+#  PLANETARY INGRESS TABLE  (--ingress)
+# ─────────────────────────────────────────────
+#
+# When does each body next ENTER each tropical sign and each IAU constellation?
+# Uses geocentric apparent ecliptic longitudes, so the times are the same for
+# every observer (--lat/--lon do not matter).  Entering a region by moving
+# backwards across its boundary (retrograde) also counts as entering it.
+
+import numpy as _np
+
+INGRESS_PLANETS = ["Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn"]
+
+# Search window (days) per body.  It must cover a FULL trip round the zodiac, so
+# the return to the starting sign is found, plus slack for each planet's swing
+# about its mean motion (Mercury up to 28 deg and Venus up to 47 deg from the
+# Sun; Jupiter's and Saturn's parallax loops).  Capped at the DE421 limit at
+# run time.
+INGRESS_HORIZON_DAYS = {
+    "Moon": 33, "Sun": 370, "Mercury": 430, "Venus": 470,
+    "Mars": 900, "Jupiter": 4600, "Saturn": 11200,
+}
+
+# Sampling interval (days).  Must be short enough that a body crosses at most
+# one boundary per step; the narrowest region is Scorpius (6.6 deg).
+INGRESS_STEP_DAYS = {
+    "Moon": 1 / 12, "Sun": 1.0, "Mercury": 0.25, "Venus": 0.5,
+    "Mars": 0.5, "Jupiter": 1.0, "Saturn": 1.0,
+}
+
+
+def _wrap180(x):
+    """Wrap an angle (or array of angles) in degrees into [-180, 180)."""
+    return (x + 180.0) % 360.0 - 180.0
+
+
+def _ingress_sign_regions():
+    """[(name, start_lon)] for the 12 tropical signs, in longitude order."""
+    return [(name, float(start)) for name, start, _end in ZODIAC]
+
+
+def _ingress_constellation_regions():
+    """
+    [(name, start_lon)] for the IAU ecliptic constellations, in longitude order.
+    IAU_ECL_BOUNDARIES lists Pisces twice (at 0 deg and at 351.65 deg) because
+    it straddles 0 deg.  0 deg is not a real boundary, so the leading entry is
+    dropped and the 351.65 deg entry stands for the whole of Pisces.
+    """
+    pairs = [(name, float(start)) for start, name in IAU_ECL_BOUNDARIES]
+    if len(pairs) > 1 and pairs[0][1] == 0.0 and pairs[0][0] == pairs[-1][0]:
+        pairs = pairs[1:]
+    return sorted(pairs, key=lambda p: p[1])
+
+
+def find_region_ingresses(lon_fn, tt0, tt1, step, regions):
+    """
+    Find when a moving body ENTERS the regions of a cyclic division of the
+    ecliptic.
+
+    lon_fn   callable: array of TT Julian dates -> array of longitudes (deg)
+    tt0,tt1  search window (TT Julian dates)
+    step     sampling interval in days
+    regions  [(name, start_lon)] sorted by start_lon; region k runs from
+             start_lon[k] up to start_lon[k+1] (cyclically)
+
+    Returns (current_index, entries, reentry).
+
+    entries[k]  first time the body enters region k inside the window, as
+                {"tt": <TT Julian date>, "retrograde": <bool>}, or None.  The
+                region the body occupies at tt0 is always None.
+    reentry     when the body RETURNS to its starting region: the first entry
+                into it after the body has been through every other region
+                (so a brief retrograde dip out of the region and back does not
+                count).  None if the circuit is not completed inside the window.
+    """
+    n      = len(regions)
+    starts = _np.array([s for _, s in regions], dtype=float)
+
+    tts  = _np.append(_np.arange(tt0, tt1, step), tt1)
+    lons = _np.asarray(lon_fn(tts), dtype=float) % 360.0
+    cur  = int(_np.searchsorted(starts, lons[0], side="right") - 1) % n
+
+    motion = _wrap180(lons[1:] - lons[:-1])      # signed motion over each step
+
+    first    = {}      # region -> (interval, boundary, direction) of its first entry
+    cur_hits = []      # every crossing INTO the starting region
+    for k, b in enumerate(starts):
+        x0 = _wrap180(lons[:-1] - b)
+        x1 = x0 + motion
+        crossed_up   = (x0 < 0) & (x1 >= 0)      # forward across b: enters region k
+        crossed_down = (x0 >= 0) & (x1 < 0)      # backward across b: enters region k-1
+        for mask, region, direction in ((crossed_up, k, +1),
+                                        (crossed_down, (k - 1) % n, -1)):
+            hits = _np.nonzero(mask)[0]
+            if len(hits) == 0:
+                continue
+            if region == cur:
+                cur_hits.extend((int(i), float(b), direction) for i in hits)
+                continue
+            i = int(hits[0])
+            if region not in first or i < first[region][0]:
+                first[region] = (i, float(b), direction)
+
+    # The body has "returned" once it has been through every other region
+    ret = None
+    if len(first) == n - 1:
+        i_all = max(v[0] for v in first.values())
+        later = [h for h in cur_hits if h[0] > i_all]
+        if later:
+            ret = min(later, key=lambda h: h[0])
+
+    jobs = list(first.items())
+    if ret is not None:
+        jobs.append(("return", ret))
+
+    entries = [None] * n
+    reentry = None
+    if jobs:
+        idx    = _np.array([v[0] for _, v in jobs])
+        bnd    = _np.array([v[1] for _, v in jobs])
+        lo     = tts[idx]
+        hi     = tts[idx + 1]
+        neg_lo = _wrap180(lons[idx] - bnd) < 0   # which side of b we start on
+
+        # Vectorised bisection on all crossings at once
+        for _ in range(30):
+            mid  = 0.5 * (lo + hi)
+            xm   = _wrap180(_np.asarray(lon_fn(mid), dtype=float) - bnd)
+            same = (xm < 0) == neg_lo
+            lo   = _np.where(same, mid, lo)
+            hi   = _np.where(same, hi, mid)
+        t_cross = 0.5 * (lo + hi)
+
+        for (key, v), t in zip(jobs, t_cross):
+            e = {"tt": float(t), "retrograde": v[2] < 0}
+            if key == "return":
+                reentry = e
+            else:
+                entries[key] = e
+
+    return cur, entries, reentry
+
+
+def _geocentric_lon_fn(eph, ts, planet_name):
+    """Return lon_fn(tt_array) -> geocentric apparent ecliptic longitude (deg)."""
+    earth = eph["earth"]
+    body  = eph[SKYFIELD_NAMES[planet_name]]
+
+    def lon_fn(tt):
+        t = ts.tt_jd(_np.atleast_1d(_np.asarray(tt, dtype=float)))
+        _, lon, _ = earth.at(t).observe(body).apparent().frame_latlon(ecliptic_frame)
+        return lon.degrees % 360.0
+
+    return lon_fn
+
+
+def _ingress_sort_key(row):
+    """Current region first, then by entry time, then regions never entered."""
+    if row["current"]:
+        return (0, 0.0)
+    if row["enters"] is None:
+        return (2, 0.0)
+    return (1, row["enters"].timestamp())
+
+
+def compute_ingresses(eph, ts, start_date, tz):
+    """
+    For every body: when does it first enter each tropical sign and each IAU
+    constellation after local noon on start_date?
+
+    Returns a list of dicts (one per body) with keys: planet, lon,
+    searched_through, signs, constellations.  signs / constellations are lists
+    of {name, current, reentry, enters (UTC datetime or None), retrograde}:
+    the current region first, then the other regions chronologically (never-
+    entered ones last), and finally a closing row for the return to the
+    current region.
+    """
+    noon_local = datetime.datetime(start_date.year, start_date.month,
+                                   start_date.day, 12, 0, 0, tzinfo=tz)
+    tt0      = ts.from_datetime(noon_local.astimezone(datetime.timezone.utc)).tt
+    tt_limit = ts.utc(2053, 10, 1).tt              # DE421 coverage ends 2053-10-09
+    if tt0 >= tt_limit:
+        return []
+
+    sign_regions = _ingress_sign_regions()
+    con_regions  = _ingress_constellation_regions()
+
+    def to_utc(tt):
+        return ts.tt_jd(tt).utc_datetime()
+
+    result = []
+    for name in INGRESS_PLANETS:
+        tt1    = min(tt0 + INGRESS_HORIZON_DAYS[name], tt_limit)
+        step   = INGRESS_STEP_DAYS[name]
+        lon_fn = _geocentric_lon_fn(eph, ts, name)
+        lon_now = float(lon_fn(_np.array([tt0]))[0])
+
+        entry = {"planet": name, "lon": lon_now, "searched_through": to_utc(tt1)}
+        for key, regions in (("signs", sign_regions),
+                             ("constellations", con_regions)):
+            cur, entries, reentry = find_region_ingresses(lon_fn, tt0, tt1, step, regions)
+            rows = []
+            for k, (rname, _start) in enumerate(regions):
+                e = entries[k]
+                rows.append({
+                    "name":       rname,
+                    "current":    k == cur,
+                    "reentry":    False,
+                    "enters":     to_utc(e["tt"]) if e else None,
+                    "retrograde": bool(e and e["retrograde"]),
+                })
+            rows.sort(key=_ingress_sort_key)       # stable: keeps zodiac order for ties
+            rows.append({                          # closing row: back to where it started
+                "name":       regions[cur][0],
+                "current":    False,
+                "reentry":    True,
+                "enters":     to_utc(reentry["tt"]) if reentry else None,
+                "retrograde": bool(reentry and reentry["retrograde"]),
+            })
+            entry[key] = rows
+        result.append(entry)
+    return result
+
+
+def print_ingress_report(eph, ts, start_date, lat, lon, tz):
+    """Print when each body enters each tropical sign and IAU constellation."""
+    data = compute_ingresses(eph, ts, start_date, tz)
+
+    IW = dict(sign=12, sent=24, con=13, cent=24)
+
+    def fmt_irow(sign, sent, con, cent):
+        return (f"  {sign:<{IW['sign']}} {sent:<{IW['sent']}}"
+                f"  {con:<{IW['con']}}  {cent:<{IW['cent']}}")
+
+    def entry_text(row):
+        if row["current"]:
+            return "(current)"
+        if row["enters"] is None:
+            return "---"
+        txt = row["enters"].astimezone(tz).strftime("%a %b %d %Y %H:%M")
+        return txt + (" Rx" if row["retrograde"] else "")
+
+    hdr   = fmt_irow("SIGN", "ENTERS", "CONSTELLATION", "ENTERS")
+    bar   = "-" * len(hdr)
+    width = len(hdr)
+
+    print()
+    print()
+    print("=" * width)
+    print(f"  PLANETARY INGRESSES  --  from {start_date.strftime('%A, %B %d, %Y')} (local noon)")
+    print("=" * width)
+
+    if not data:
+        print("  Start date is beyond the ephemeris coverage (DE421 ends 2053-10-09).")
+        print("=" * width)
+        print()
+        print()
+        return
+
+    for d in data:
+        signs = d["signs"]
+        cons  = d["constellations"]
+        ends  = d["searched_through"].astimezone(tz).strftime("%b %d %Y")
+        print()
+        print(f"  {d['planet'].upper()}   now in {signs[0]['name']} "
+              f"({d['lon'] % 30:.1f} deg) / {cons[0]['name']}   "
+              f"[searched through {ends}]")
+        print(bar)
+        print(hdr)
+        print(bar)
+        for i in range(max(len(signs), len(cons))):
+            s = signs[i] if i < len(signs) else None
+            c = cons[i]  if i < len(cons)  else None
+            print(fmt_irow(s["name"] if s else "", entry_text(s) if s else "",
+                           c["name"] if c else "", entry_text(c) if c else ""))
+
+    print(bar)
+    print("  ENTERS      = first time the body crosses into the sign/constellation")
+    print("  Rx          = entered by moving backwards (retrograde)")
+    print("  (current)   = the body is already in it at the start date")
+    print("  last row    = the body's return to the sign/constellation in the first row,")
+    print("                once it has been through all the others")
+    print("  ---         = no entry within the search window (it ends 2053-10-09 for DE421)")
+    print("  Longitudes are geocentric apparent; times are local and the same for any location.")
+    print()
+    print()
+    print("=" * width)
+    print()
+    print()
+
+
+def build_ingress_json(eph, ts, start_date, lat, lon, tz):
+    """Return ingress data as a dict keyed by body, for --json output."""
+    def rows_json(rows):
+        return [{"name":       r["name"],
+                 "current":    r["current"],
+                 "reentry":    r["reentry"],
+                 "enters":     _fmt_local(r["enters"], tz),
+                 "retrograde": r["retrograde"]} for r in rows]
+
+    out = {}
+    for d in compute_ingresses(eph, ts, start_date, tz):
+        out[d["planet"]] = {
+            "longitude_deg":    round(d["lon"], 4),
+            "searched_through": _fmt_local(d["searched_through"], tz),
+            "signs":            rows_json(d["signs"]),
+            "constellations":   rows_json(d["constellations"]),
+        }
+    return out
+
+
+# ─────────────────────────────────────────────
+#  ASPECT APPROACH  (closing / widening + closest approach)
+# ─────────────────────────────────────────────
+#
+# For each conjunction / opposition in the daily table: is it tightening or
+# loosening, and when is (or was) its closest approach?  The measure is the
+# ecliptic-longitude offset from exact that the table already uses, computed
+# for the same observer, so these numbers agree with the table.
+
+# Search half-window and sampling step (days).  Pairs involving the Moon close
+# and open within hours, so they get a short, fine window; everything else
+# gets a long window because slow pairs (Jupiter/Saturn) take months.
+APPROACH_HALF_WINDOW_DAYS = {"fast": 6.0, "slow": 400.0}
+APPROACH_STEP_DAYS        = {"fast": 1 / 12, "slow": 0.25}
+
+
+def find_closest_approach(d_fn, tt0, half_window, step):
+    """
+    d_fn         vectorised callable: array of TT Julian dates -> signed offset
+                 (deg) of the aspect from exact, in [-180, 180)
+    tt0          reference time (TT Julian date)
+    half_window  how far either side of tt0 to look (days)
+    step         sampling interval (days)
+
+    Trend is "closing" if |offset| is shrinking at tt0, else "widening".  The
+    closest approach is the first local minimum of |offset| found by walking
+    FORWARD in time when closing (the coming exact aspect or near miss) or
+    BACKWARD when widening (the one that has just passed).
+
+    Returns {"trend", "tt", "min_off"}; tt / min_off are None when no minimum
+    lies inside the window.
+    """
+    n   = int(round(half_window / step))
+    tts = tt0 + _np.arange(-n, n + 1) * step
+    a   = _np.abs(_np.asarray(d_fn(tts), dtype=float))
+    i0  = n
+
+    closing = bool(a[i0 + 1] < a[i0 - 1])
+    trend   = "closing" if closing else "widening"
+
+    j = None
+    if closing:
+        for k in range(i0, len(a) - 1):
+            if a[k] <= a[k - 1] and a[k] < a[k + 1]:
+                j = k
+                break
+    else:
+        for k in range(i0, 0, -1):
+            if a[k] <= a[k + 1] and a[k] < a[k - 1]:
+                j = k
+                break
+    if j is None:
+        return {"trend": trend, "tt": None, "min_off": None}
+
+    # Refine inside [tts[j-1], tts[j+1]] with repeated fine grids
+    lo, hi = float(tts[j - 1]), float(tts[j + 1])
+    for _ in range(5):
+        g = _np.linspace(lo, hi, 101)
+        v = _np.abs(_np.asarray(d_fn(g), dtype=float))
+        k = int(_np.argmin(v))
+        lo, hi = float(g[max(k - 1, 0)]), float(g[min(k + 1, 100)])
+    t_star  = 0.5 * (lo + hi)
+    min_off = float(_np.abs(_np.asarray(d_fn(_np.array([t_star])), dtype=float))[0])
+    return {"trend": trend, "tt": t_star, "min_off": min_off}
+
+
+def aspect_approach(eph, ts, observer, name_a, name_b, aspect, t_now):
+    """
+    Closing/widening and closest approach for one listed aspect.
+    aspect is "conj" or "opp"; t_now is a Skyfield Time (the table's local noon).
+
+    Returns a dict, or None if the search could not be run (for example near
+    the edge of the ephemeris):
+      trend           "closing" or "widening"
+      when            UTC datetime of the closest approach, or None
+      days_from_now   signed days from t_now (negative = in the past), or None
+      min_off_deg     longitude offset from exact at that moment, or None
+      true_off_deg    true on-sky offset from exact at that moment, or None
+      window_days     half-window that was searched
+    """
+    key    = "fast" if "Moon" in (name_a, name_b) else "slow"
+    half   = APPROACH_HALF_WINDOW_DAYS[key]
+    step   = APPROACH_STEP_DAYS[key]
+    target = 0.0 if aspect == "conj" else 180.0
+    body_a = eph[SKYFIELD_NAMES[name_a]]
+    body_b = eph[SKYFIELD_NAMES[name_b]]
+
+    def d_fn(tt):
+        t   = ts.tt_jd(_np.atleast_1d(_np.asarray(tt, dtype=float)))
+        obs = observer.at(t)
+        _, lon_a, _ = obs.observe(body_a).apparent().frame_latlon(ecliptic_frame)
+        _, lon_b, _ = obs.observe(body_b).apparent().frame_latlon(ecliptic_frame)
+        return _wrap180(lon_a.degrees - lon_b.degrees - target)
+
+    try:
+        res = find_closest_approach(d_fn, float(t_now.tt), half, step)
+        when = days = true_off = None
+        if res["tt"] is not None:
+            t_star = ts.tt_jd(res["tt"])
+            obs    = observer.at(t_star)
+            sep    = obs.observe(body_a).apparent().separation_from(
+                     obs.observe(body_b).apparent()).degrees
+            true_off = float(sep if aspect == "conj" else 180.0 - sep)
+            when     = t_star.utc_datetime()
+            days     = res["tt"] - float(t_now.tt)
+    except Exception:
+        return None
+
+    return {"trend": res["trend"], "when": when, "days_from_now": days,
+            "min_off_deg": res["min_off"], "true_off_deg": true_off,
+            "window_days": half}
+
+
+def _fmt_days_rel(days):
+    """Signed days -> 'in 2.1 days', '5.0 hours ago', 'in 3.4 months'."""
+    ad = abs(days)
+    if ad < 1.0:
+        txt = f"{ad * 24:.1f} hours"
+    elif ad < 120:
+        txt = f"{ad:.1f} days"
+    else:
+        txt = f"{ad / 30.4375:.1f} months"
+    return f"in {txt}" if days >= 0 else f"{txt} ago"
+
+
+def format_approach(ap, tz):
+    """One-line description of an aspect_approach() result ('' if unavailable)."""
+    if ap is None:
+        return ""
+    if ap["when"] is None:
+        return (f"{ap['trend']}; no closest approach within "
+                f"+/-{ap['window_days']:.0f} days")
+    days  = ap["days_from_now"]
+    fmt   = "%a %b %d %Y %H:%M" if abs(days) > 300 else "%a %b %d %H:%M"
+    when  = ap["when"].astimezone(tz).strftime(fmt)
+    exact = ap["min_off_deg"] < 0.05
+    txt   = f"{ap['trend']}: {'exact' if exact else 'closest'} {when} ({_fmt_days_rel(days)})"
+    if not exact:
+        txt += f", {ap['min_off_deg']:.1f} deg from exact"
+    txt += f"; true offset {ap['true_off_deg']:.1f} deg"
+    return txt
+
+
 def print_eclipse_report(eph, ts, start_date, lat, lon, tz):
     """Print next partial and total eclipses (lunar and solar)."""
     lon_sign = E if lon >= 0 else -E
@@ -3235,11 +3695,21 @@ def build_daily_json(eph, ts, date, lat, lon, tz):
         bodies_lon[name] = ecl_lon
         bodies_rx[name]  = retrograde
 
-    conjunctions = [
-        {"body_a": a, "body_b": b, "separation_deg": diff, "aspect": aspect,
-         "tight": diff <= 3.0}
-        for a, b, diff, aspect in check_conjunctions(bodies_lon)
-    ]
+    conjunctions = []
+    for a, b, diff, aspect in check_conjunctions(bodies_lon):
+        ap = aspect_approach(eph, ts, observer, a, b, aspect, t_noon)
+        conjunctions.append({
+            "body_a": a, "body_b": b, "separation_deg": diff, "aspect": aspect,
+            "tight": diff <= 3.0,
+            "approach": None if ap is None else {
+                "trend":                   ap["trend"],
+                "closest_local":           _fmt_local(ap["when"], tz) if ap["when"] else None,
+                "days_from_noon":          None if ap["days_from_now"] is None else round(ap["days_from_now"], 3),
+                "min_from_exact_deg":      None if ap["min_off_deg"]  is None else round(ap["min_off_deg"], 3),
+                "true_offset_deg":         None if ap["true_off_deg"] is None else round(ap["true_off_deg"], 3),
+                "search_half_window_days": ap["window_days"],
+            },
+        })
 
     return {
         "date":              date.isoformat(),
@@ -3528,6 +3998,9 @@ def output_json(args, eph, ts, start_date, lat, lon, tz):
     if args.equinoxes:
         out["equinoxes"] = build_equinox_json(eph, ts, start_date, lat, lon, tz)
 
+    if args.ingress:
+        out["ingress"] = build_ingress_json(eph, ts, start_date, lat, lon, tz)
+
     print(json.dumps(out, indent=2, default=str))
 
 
@@ -3576,6 +4049,8 @@ Ephemeris:   de421.bsp (~17MB, downloaded automatically on first run)
                         help="Show next equinoxes and solstices with solar noon and moon phase")
     parser.add_argument("--risings",        action="store_true", default=False,
                         help="Show risings, transits, and settings for planets and stars")
+    parser.add_argument("--ingress",        action="store_true", default=False,
+                        help="Show when each planet enters each zodiac sign and IAU constellation")
     parser.add_argument("--json",          action="store_true", default=False,
                         help="Output all requested reports as a single JSON object")
     args = parser.parse_args()
@@ -3629,6 +4104,9 @@ Ephemeris:   de421.bsp (~17MB, downloaded automatically on first run)
 
     if args.equinoxes:
         print_equinox_report(eph, ts, start_date, lat, lon, tz)
+
+    if args.ingress:
+        print_ingress_report(eph, ts, start_date, lat, lon, tz)
 
 if __name__ == "__main__":
     main()
